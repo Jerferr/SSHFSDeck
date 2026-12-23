@@ -1,0 +1,101 @@
+import Foundation
+
+@main
+struct TestMain {
+    static func assertTrue(_ cond: Bool, _ msg: String) {
+        if !cond {
+            fputs("FAIL: \(msg)\n", stderr)
+            exit(1)
+        }
+    }
+
+    static func main() {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sshfsdeck_test_\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let subConf = tmpDir.appendingPathComponent("sub.conf")
+        try! """
+        Host lab-gpu
+            HostName 192.0.2.10
+            User researcher
+            Port 2222
+            IdentityFile ~/.ssh/id_lab
+        """.write(to: subConf, atomically: true, encoding: .utf8)
+
+        let mainConf = tmpDir.appendingPathComponent("config")
+        try! """
+        # Global defaults
+        Include \(subConf.path)
+
+        Host prod-web web-primary
+            HostName 203.0.113.10
+            ProxyJump bastion
+            IdentityFile "~/.ssh/prod key"
+
+        Host dev-*
+            User devops
+
+        Host dev-api
+            HostName 198.51.100.20
+
+        Host *
+            User defaultuser
+            Port 22
+        """.write(to: mainConf, atomically: true, encoding: .utf8)
+
+        let parsed = SSHConfigParser.parse(configPath: mainConf.path)
+        assertTrue(parsed.fileExists, "config should exist")
+        assertTrue(parsed.hosts.count == 3, "expected 3 concrete hosts, got \(parsed.hosts.count): \(parsed.hosts.map(\.alias))")
+
+        let byAlias = Dictionary(uniqueKeysWithValues: parsed.hosts.map { ($0.alias, $0) })
+
+        let lab = byAlias["lab-gpu"]!
+        assertTrue(lab.hostName == "192.0.2.10", "lab hostName")
+        assertTrue(lab.user == "researcher", "lab user")
+        assertTrue(lab.port == 2222, "lab port")
+        assertTrue(lab.endpointDisplay == "researcher@192.0.2.10:2222", "lab endpoint: \(lab.endpointDisplay)")
+
+        let prod = byAlias["prod-web"]!
+        assertTrue(prod.otherAliases == ["web-primary"], "prod otherAliases")
+        assertTrue(prod.user == "defaultuser", "prod should inherit Host * user")
+        assertTrue(prod.proxyJump == "bastion", "prod proxyJump")
+        assertTrue(prod.identityFiles.contains("~/.ssh/prod key"), "prod quoted identity file")
+
+        let dev = byAlias["dev-api"]!
+        assertTrue(dev.user == "devops", "dev-api should inherit dev-* user, got \(String(describing: dev.user))")
+        assertTrue(dev.port == 22, "dev-api should inherit Host * port")
+
+        // Test remote path normalization & command building
+        var cfg = HostMountConfig.makeDefault(for: "lab-gpu", mountRoot: "~/Mounts")
+        cfg.remotePath = "~/workspace"
+        assertTrue(cfg.normalizedRemotePath == "workspace", "expected ~/workspace -> workspace, got \(cfg.normalizedRemotePath)")
+        cfg.remotePath = "~"
+        assertTrue(cfg.normalizedRemotePath == "", "expected ~ -> empty")
+        cfg.remotePath = "/data/models"
+        assertTrue(cfg.normalizedRemotePath == "/data/models", "expected absolute path preserved")
+
+        var prefs = AppPreferences.default
+        prefs.sshConfigPath = mainConf.path
+        let args = MountEngine.buildMountArguments(host: lab, config: cfg, preferences: prefs, batchMode: true)
+        assertTrue(args.first == "lab-gpu:/data/models", "first arg should be lab-gpu:/data/models, got \(String(describing: args.first))")
+        assertTrue(args.contains("-F") && args.contains(mainConf.path), "should pass -F configPath")
+        assertTrue(args.contains(where: { $0.contains("volname=lab-gpu") }), "should contain volname")
+        assertTrue(args.contains(where: { $0.contains("BatchMode=yes") }), "should contain BatchMode=yes")
+        assertTrue(args.contains(where: { $0.contains("defer_permissions") }), "should contain defer_permissions")
+
+        // Verify backend detection returns consistent state on any machine (including CI without FUSE)
+        let backend = MountEngine.detectBackend(customSSHFSPath: "")
+        assertTrue(!backend.backendName.isEmpty, "backendName should not be empty")
+        assertTrue(backend.isReady == (backend.sshfsPath != nil), "isReady should match sshfsPath presence")
+
+        // Verify friendly error mapping
+        let permErr = MountEngine.friendlyError(exitCode: 1, rawOutput: "Permission denied (publickey).")
+        assertTrue(permErr.summary.contains("认证失败"), "friendly auth error")
+        let timeoutErr = MountEngine.friendlyError(exitCode: -99, rawOutput: "")
+        assertTrue(timeoutErr.summary.contains("超时"), "friendly timeout error")
+
+        print("ALL TESTS PASSED (\(parsed.hosts.count) hosts parsed, backend=\(backend.backendName), sshfs=\(backend.sshfsPath ?? "nil"))")
+    }
+}
