@@ -103,22 +103,95 @@ enum MountEngine {
     }
 
     static func listActiveMounts() -> [String: String] {
-        let result = runCommand(executable: "/sbin/mount", arguments: [], timeout: 5)
-        guard result.exitCode == 0 else { return [:] }
+        // Read directly from kernel in-memory mount table with MNT_NOWAIT.
+        // NEVER calls stat() or touches remote/NFS mountpoints, so it cannot hang on dead mounts.
+        let count = getfsstat(nil, 0, MNT_NOWAIT)
+        guard count > 0 else { return [:] }
+
+        var buffer = Array(repeating: statfs(), count: Int(count) + 8)
+        let actualCount = buffer.withUnsafeMutableBufferPointer { ptr -> Int32 in
+            let byteSize = Int32(ptr.count * MemoryLayout<statfs>.stride)
+            return getfsstat(ptr.baseAddress, byteSize, MNT_NOWAIT)
+        }
+        guard actualCount > 0 else { return [:] }
 
         var mounts: [String: String] = [:]
-        for line in result.stdout.components(separatedBy: .newlines) {
-            guard let onRange = line.range(of: " on "),
-                  let parenRange = line.range(of: " (", options: .backwards),
-                  parenRange.lowerBound > onRange.upperBound else {
-                continue
-            }
-            let source = String(line[..<onRange.lowerBound]).trimmingCharacters(in: .whitespaces)
-            let mountPoint = String(line[onRange.upperBound..<parenRange.lowerBound])
-            let stdPath = URL(fileURLWithPath: mountPoint).standardizedFileURL.path
-            mounts[stdPath] = source
+        for i in 0..<Int(actualCount) {
+            let mountPoint = extractCString(&buffer[i].f_mntonname)
+            let source = extractCString(&buffer[i].f_mntfromname)
+            guard !mountPoint.isEmpty else { continue }
+            mounts[MountPath.normalize(mountPoint)] = source
         }
         return mounts
+    }
+
+    private static func extractCString<T>(_ tuple: inout T) -> String {
+        withUnsafePointer(to: &tuple) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: MemoryLayout<T>.size) { cStr in
+                String(cString: cStr)
+            }
+        }
+    }
+
+    /// Inspect in-memory process table to find sshfs/go-nfsv4 processes bound to a specific mountpoint.
+    /// Zero filesystem syscalls — safe even when the mount is hung in kernel NFS loopback.
+    static func processIDs(forMountPath mountPath: String) -> [Int32] {
+        let target = MountPath.normalize(mountPath)
+        let result = runCommand(executable: "/bin/ps", arguments: ["-axo", "pid,args"], timeout: 4)
+        guard result.exitCode == 0 else { return [] }
+
+        var pids: [Int32] = []
+        for rawLine in result.stdout.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            let parts = line.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count == 2, let pid = Int32(parts[0]) else { continue }
+            let cmd = String(parts[1])
+            let isMountDaemon = cmd.contains("go-nfsv4") || cmd.contains("/sshfs ") || cmd.hasPrefix("sshfs ")
+            guard isMountDaemon else { continue }
+            // Match exact path token (followed by end of line or space)
+            if cmd.hasSuffix(" " + target) || cmd.contains(" " + target + " ") {
+                pids.append(pid)
+            }
+        }
+        return pids
+    }
+
+    static func cleanupOrphanedMountProcesses(for mountPath: String) {
+        let pids = processIDs(forMountPath: mountPath)
+        guard !pids.isEmpty else { return }
+        for pid in pids {
+            kill(pid, SIGTERM)
+        }
+        Thread.sleep(forTimeInterval: 0.35)
+        for pid in pids {
+            if kill(pid, 0) == 0 {
+                kill(pid, SIGKILL)
+            }
+        }
+    }
+
+    /// Detect stale `fuse-t:` mounts whose backing `sshfs`/`go-nfsv4` daemon has already died.
+    static func staleMountPaths(activeMounts: [String: String]) -> Set<String> {
+        let fuseTMounts = activeMounts.filter { $0.value.hasPrefix("fuse-t:") }
+        guard !fuseTMounts.isEmpty else { return [] }
+
+        let result = runCommand(executable: "/bin/ps", arguments: ["-axo", "args"], timeout: 4)
+        guard result.exitCode == 0 else { return [] }
+        let psText = result.stdout
+
+        var stale = Set<String>()
+        for (mountPath, _) in fuseTMounts {
+            let target = MountPath.normalize(mountPath)
+            let hasDaemon = psText.components(separatedBy: .newlines).contains { line in
+                let isDaemon = line.contains("go-nfsv4") || line.contains("/sshfs ") || line.hasPrefix("sshfs ")
+                return isDaemon && (line.hasSuffix(" " + target) || line.contains(" " + target + " "))
+            }
+            if !hasDaemon {
+                stale.insert(target)
+            }
+        }
+        return stale
     }
 
     static func buildMountArguments(
@@ -164,8 +237,9 @@ enum MountEngine {
         if config.autoReconnect {
             options.append("reconnect")
         }
-        options.append("ServerAliveInterval=15")
-        options.append("ServerAliveCountMax=3")
+        options.append("ServerAliveInterval=10")
+        options.append("ServerAliveCountMax=2")
+        options.append("TCPKeepAlive=yes")
         options.append("ConnectTimeout=\(hasJump ? 20 : 12)")
         if batchMode {
             options.append("BatchMode=yes")
@@ -251,6 +325,14 @@ enum MountEngine {
         let fm = FileManager.default
         let mountPath = config.expandedLocalMountPath
 
+        // 1. Check in-memory mount table FIRST before touching the directory (avoids stat() hang on stale mounts!)
+        if listActiveMounts()[mountPath] != nil {
+            return .success(())
+        }
+
+        // 2. Clean up any orphaned go-nfsv4/sshfs daemon left behind by a prior failed/timed-out mount
+        cleanupOrphanedMountProcesses(for: mountPath)
+
         do {
             try fm.createDirectory(atPath: mountPath, withIntermediateDirectories: true)
         } catch {
@@ -258,10 +340,6 @@ enum MountEngine {
                 summary: "无法创建本地挂载目录",
                 detail: "\(mountPath)\n\(error.localizedDescription)"
             ))
-        }
-
-        if listActiveMounts()[mountPath] != nil {
-            return .success(())
         }
 
         if let contents = try? fm.contentsOfDirectory(atPath: mountPath),
@@ -289,6 +367,11 @@ enum MountEngine {
             }
         }
 
+        // 3. Never leak orphaned go-nfsv4/sshfs daemons after a failed or timed-out mount!
+        if listActiveMounts()[mountPath] == nil {
+            cleanupOrphanedMountProcesses(for: mountPath)
+        }
+
         let combined = [result.stderr, result.stdout]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -298,35 +381,49 @@ enum MountEngine {
     }
 
     static func unmount(mountPath: String, force: Bool = false) -> Result<Void, MountError> {
-        let stdPath = URL(fileURLWithPath: (mountPath as NSString).expandingTildeInPath).standardizedFileURL.path
+        // Pure lexical normalization — NEVER stat() a potentially hung NFS mountpoint before unmounting!
+        let stdPath = MountPath.normalize(mountPath)
 
         if !force {
-            let r1 = runCommand(executable: "/sbin/umount", arguments: [stdPath], timeout: 10)
+            let r1 = runCommand(executable: "/sbin/umount", arguments: [stdPath], timeout: 8)
             if r1.exitCode == 0 || listActiveMounts()[stdPath] == nil {
+                cleanupOrphanedMountProcesses(for: stdPath)
                 return .success(())
             }
-            let r2 = runCommand(executable: "/usr/sbin/diskutil", arguments: ["unmount", stdPath], timeout: 10)
+            let r2 = runCommand(executable: "/usr/sbin/diskutil", arguments: ["unmount", stdPath], timeout: 8)
             if r2.exitCode == 0 || listActiveMounts()[stdPath] == nil {
+                cleanupOrphanedMountProcesses(for: stdPath)
                 return .success(())
             }
             let detail = [r2.stderr, r1.stderr].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n")
+            let isBusy = detail.localizedCaseInsensitiveContains("busy")
+            let isTimeout = r1.exitCode == -99 || r2.exitCode == -99
             return .failure(MountError(
-                summary: detail.localizedCaseInsensitiveContains("busy") ? "目录正被占用，请关闭相关窗口后重试或使用强制卸载" : "卸载失败",
+                summary: isTimeout ? "卸载超时（挂载可能已卡死），请点击「强制卸载」清理" : (isBusy ? "目录正被占用，可点击「强制卸载」或关闭相关窗口后重试" : "卸载失败"),
                 detail: detail.isEmpty ? "exit code \(r2.exitCode)" : detail
             ))
         } else {
-            let r1 = runCommand(executable: "/usr/sbin/diskutil", arguments: ["unmount", "force", stdPath], timeout: 10)
+            // Try kernel force unmount first; then clean up daemon processes if still stuck, then retry!
+            let r1 = runCommand(executable: "/usr/sbin/diskutil", arguments: ["unmount", "force", stdPath], timeout: 8)
             if r1.exitCode == 0 || listActiveMounts()[stdPath] == nil {
+                cleanupOrphanedMountProcesses(for: stdPath)
                 return .success(())
             }
-            let r2 = runCommand(executable: "/sbin/umount", arguments: ["-f", stdPath], timeout: 10)
+            let r2 = runCommand(executable: "/sbin/umount", arguments: ["-f", stdPath], timeout: 8)
             if r2.exitCode == 0 || listActiveMounts()[stdPath] == nil {
+                cleanupOrphanedMountProcesses(for: stdPath)
                 return .success(())
             }
-            let detail = [r2.stderr, r1.stderr].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n")
+            // Terminate stuck backing daemons and make one final unmount attempt
+            cleanupOrphanedMountProcesses(for: stdPath)
+            let r3 = runCommand(executable: "/sbin/umount", arguments: ["-f", stdPath], timeout: 6)
+            if r3.exitCode == 0 || listActiveMounts()[stdPath] == nil {
+                return .success(())
+            }
+            let detail = [r3.stderr, r2.stderr, r1.stderr].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n")
             return .failure(MountError(
-                summary: "强制卸载失败",
-                detail: detail.isEmpty ? "exit code \(r2.exitCode)" : detail
+                summary: "强制卸载失败（如仍有进程占用，可重启访达或稍后重试）",
+                detail: detail.isEmpty ? "exit code \(r3.exitCode)" : detail
             ))
         }
     }

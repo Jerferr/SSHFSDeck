@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import Network
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -32,12 +33,17 @@ final class AppViewModel: ObservableObject {
 
     @Published var editingHost: SSHHostEntry?
     @Published var diagnosingHost: SSHHostEntry?
+    @Published var staleAliases: Set<String> = []
     @Published var showSettings: Bool = false
     @Published var showAddManualHost: Bool = false
     @Published var showLogs: Bool = false
     @Published var toastMessage: String?
 
     private let store = ConfigStore()
+    private let monitorQueue = DispatchQueue(label: "local.sshfsdeck.monitor", qos: .utility)
+    private var isRefreshingStatuses = false
+    private var networkMonitor: NWPathMonitor?
+    private var lastNetworkSignature: String?
     private var pollTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
     private var toastClearTask: Task<Void, Never>?
@@ -66,11 +72,13 @@ final class AppViewModel: ObservableObject {
         refreshAll(initialLaunch: true)
         setupPolling()
         setupWakeObserver()
+        setupNetworkMonitor()
         setupConfigFileWatcher()
     }
 
     deinit {
         pollTimer?.invalidate()
+        networkMonitor?.cancel()
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
@@ -198,12 +206,14 @@ final class AppViewModel: ObservableObject {
 
     func refreshAll(initialLaunch: Bool = false) {
         let currentPrefs = preferences
-        Task.detached(priority: .userInitiated) {
+        monitorQueue.async { [weak self] in
             let backend = MountEngine.detectBackend(customSSHFSPath: currentPrefs.customSSHFSPath)
             let parsed = SSHConfigParser.parse(configPath: currentPrefs.sshConfigPath)
             let activeMounts = MountEngine.listActiveMounts()
+            let stalePaths = MountEngine.staleMountPaths(activeMounts: activeMounts)
 
-            await MainActor.run {
+            DispatchQueue.main.async {
+                guard let self else { return }
                 self.backendInfo = backend
                 self.sshConfigExists = parsed.fileExists
                 self.sshConfigMessage = parsed.errorMessage
@@ -235,7 +245,7 @@ final class AppViewModel: ObservableObject {
                 }
 
                 self.hosts = combined
-                self.applyActiveMounts(activeMounts)
+                self.applyActiveMounts(activeMounts, stalePaths: stalePaths)
 
                 if initialLaunch && !self.didAutoMount {
                     self.didAutoMount = true
@@ -246,15 +256,24 @@ final class AppViewModel: ObservableObject {
     }
 
     func refreshMountStatuses() {
-        Task.detached(priority: .utility) {
+        // Prevent overlapping polls on a dedicated serial queue (never starves Swift cooperative pool).
+        guard !isRefreshingStatuses else { return }
+        isRefreshingStatuses = true
+
+        monitorQueue.async { [weak self] in
             let activeMounts = MountEngine.listActiveMounts()
-            await MainActor.run {
-                self.applyActiveMounts(activeMounts)
+            let stalePaths = MountEngine.staleMountPaths(activeMounts: activeMounts)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isRefreshingStatuses = false
+                self.applyActiveMounts(activeMounts, stalePaths: stalePaths)
             }
         }
     }
 
-    private func applyActiveMounts(_ activeMounts: [String: String]) {
+    private func applyActiveMounts(_ activeMounts: [String: String], stalePaths: Set<String> = []) {
+        var newStaleAliases = Set<String>()
+
         for host in hosts {
             let alias = host.alias
             let existing = mountStatuses[alias] ?? .unmounted
@@ -263,8 +282,19 @@ final class AppViewModel: ObservableObject {
             let cfg = effectiveConfig(for: alias)
             let stdPath = cfg.expandedLocalMountPath
             if let source = activeMounts[stdPath] {
-                mountStatuses[alias] = .mounted(source: source)
-                userInitiatedUnmounts.remove(alias)
+                if stalePaths.contains(stdPath) {
+                    newStaleAliases.insert(alias)
+                    mountStatuses[alias] = .error(
+                        message: "挂载已失效（后台进程已退出），请点击「强制卸载」清理",
+                        detail: "挂载点 \(cfg.compactLocalMountPath) 仍残留在系统挂载表中（\(source)），但对应的 sshfs/go-nfsv4 进程已退出。"
+                    )
+                    if case .mounted = existing {
+                        appendLog(host: alias, level: .warning, message: "检测到失效挂载：\(cfg.compactLocalMountPath)")
+                    }
+                } else {
+                    mountStatuses[alias] = .mounted(source: source)
+                    userInitiatedUnmounts.remove(alias)
+                }
             } else if case .mounted = existing {
                 mountStatuses[alias] = .unmounted
                 if userInitiatedUnmounts.contains(alias) {
@@ -283,6 +313,8 @@ final class AppViewModel: ObservableObject {
                 }
             }
         }
+
+        staleAliases = newStaleAliases
     }
 
     private func triggerAutoMountsIfNeeded() {
@@ -550,7 +582,8 @@ final class AppViewModel: ObservableObject {
 
     func openInFinder(host: SSHHostEntry) {
         let path = effectiveConfig(for: host.alias).expandedLocalMountPath
-        let url = URL(fileURLWithPath: path)
+        // Use isDirectory: true so Foundation does NOT invoke blocking stat() on the main thread!
+        let url = URL(fileURLWithPath: path, isDirectory: true)
         NSWorkspace.shared.open(url)
     }
 
@@ -655,7 +688,6 @@ final class AppViewModel: ObservableObject {
             hostConfigs[host.alias] = cfg
             persist()
         }
-        try? FileManager.default.createDirectory(atPath: cfg.expandedLocalMountPath, withIntermediateDirectories: true)
         let sshfsPath = backendInfo.sshfsPath ?? "/usr/local/bin/sshfs"
         let cmd = MountEngine.previewCommand(
             sshfsPath: sshfsPath,
@@ -664,7 +696,20 @@ final class AppViewModel: ObservableObject {
             preferences: preferences,
             batchMode: false
         )
-        openCommandInTerminal(cmd, logHost: host.alias)
+        let mountPath = cfg.expandedLocalMountPath
+        let prefs = preferences
+        let terminals = installedTerminals
+
+        // Create mount dir off the main thread, and skip if already mounted (never stat() a stale NFS mount on main thread).
+        DispatchQueue.global(qos: .userInitiated).async {
+            if MountEngine.listActiveMounts()[mountPath] == nil {
+                try? FileManager.default.createDirectory(atPath: mountPath, withIntermediateDirectories: true)
+            }
+            DispatchQueue.main.async {
+                AppLauncher.runCommandInTerminal(command: cmd, preferredID: prefs.defaultTerminalID, installed: terminals)
+                self.appendLog(host: host.alias, level: .info, message: "已在终端启动命令：\(cmd)")
+            }
+        }
     }
 
     func copyMountPath(host: SSHHostEntry) {
@@ -744,9 +789,29 @@ final class AppViewModel: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                self?.appendLog(host: nil, level: .info, message: "系统已唤醒，正在安全刷新挂载状态")
                 self?.refreshMountStatuses()
             }
         }
+    }
+
+    private func setupNetworkMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let ifaceNames = path.availableInterfaces.map(\.name).sorted().joined(separator: ",")
+            let signature = "\(path.status)|\(ifaceNames)|expensive=\(path.isExpensive)"
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let previous = self.lastNetworkSignature
+                self.lastNetworkSignature = signature
+                guard previous != nil && previous != signature else { return }
+                let statusText = (path.status == .satisfied) ? "网络已切换/恢复" : "网络已断开"
+                self.appendLog(host: nil, level: .info, message: "\(statusText)，正在非阻塞校验挂载状态")
+                self.refreshMountStatuses()
+            }
+        }
+        monitor.start(queue: monitorQueue)
+        self.networkMonitor = monitor
     }
 
     private func setupConfigFileWatcher() {

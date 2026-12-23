@@ -140,12 +140,23 @@ struct TestMain {
         assertTrue(roundTrip.hostConfigs["lab-gpu"]?.trimmedGroupName == "实验室", "round-trip groupName")
         assertTrue(roundTrip.hostConfigs["lab-gpu"]?.isHidden == true, "round-trip isHidden")
 
+        // Verify pure-lexical MountPath normalization (zero filesystem stat calls)
+        assertTrue(MountPath.normalize("/a/b/../c/./d/") == "/a/c/d", "MountPath normalize complex path")
+        assertTrue(MountPath.normalize("///") == "/", "MountPath normalize root")
+        assertTrue(MountPath.normalize("~/Mounts/demo/") == NSHomeDirectory() + "/Mounts/demo", "MountPath expand tilde")
+        assertTrue(MountPath.compact(NSHomeDirectory() + "/Mounts/demo") == "~/Mounts/demo", "MountPath compact home")
+        assertTrue(MountPath.compact("/tmp/demo") == "/tmp/demo", "MountPath compact non-home")
+
+        // Verify non-blocking getfsstat mount reader returns root mount
+        let activeMounts = MountEngine.listActiveMounts()
+        assertTrue(activeMounts["/"] != nil, "getfsstat should include root mount /")
+
         // Verify friendly error mapping
         let permErr = MountEngine.friendlyError(exitCode: 1, rawOutput: "Permission denied (publickey).")
         assertTrue(permErr.summary.contains("认证失败"), "friendly auth error")
         let timeoutErr = MountEngine.friendlyError(exitCode: -99, rawOutput: "")
         assertTrue(timeoutErr.summary.contains("超时"), "friendly timeout error")
 
-        print("ALL TESTS PASSED (\(parsed.hosts.count) hosts parsed, backend=\(backend.backendName), sshfs=\(backend.sshfsPath ?? "nil"))")
+        print("ALL TESTS PASSED (\(parsed.hosts.count) hosts parsed, backend=\(backend.backendName), sshfs=\(backend.sshfsPath ?? "nil"), mounts=\(activeMounts.count))")
     }
 }

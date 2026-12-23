@@ -168,17 +168,11 @@ struct HostMountConfig: Codable, Equatable {
     }
 
     var expandedLocalMountPath: String {
-        let expanded = (localMountPath as NSString).expandingTildeInPath
-        return URL(fileURLWithPath: expanded).standardizedFileURL.path
+        MountPath.normalize(localMountPath)
     }
 
     var compactLocalMountPath: String {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let path = expandedLocalMountPath
-        if path.hasPrefix(home) {
-            return "~" + path.dropFirst(home.count)
-        }
-        return path
+        MountPath.compact(localMountPath)
     }
 
     var normalizedRemotePath: String {

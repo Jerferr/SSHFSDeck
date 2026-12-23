@@ -44,6 +44,7 @@ swiftc \
   -target arm64-apple-macosx14.0 \
   -framework Foundation \
   "$PROJECT_DIR/Sources/SSHFSDeck/Models.swift" \
+  "$PROJECT_DIR/Sources/SSHFSDeck/MountPath.swift" \
   "$PROJECT_DIR/Sources/SSHFSDeck/SSHConfigParser.swift" \
   "$PROJECT_DIR/Sources/SSHFSDeck/MountEngine.swift" \
   "$PROJECT_DIR/tests/test_parser.swift" \

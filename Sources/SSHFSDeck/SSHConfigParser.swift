@@ -38,7 +38,7 @@ struct SSHConfigParser {
         var lastError: String?
 
         func parseFile(_ filePath: String) {
-            let stdPath = URL(fileURLWithPath: filePath).standardizedFileURL.path
+            let stdPath = MountPath.normalize(filePath)
             guard !visited.contains(stdPath) else { return }
             visited.insert(stdPath)
 

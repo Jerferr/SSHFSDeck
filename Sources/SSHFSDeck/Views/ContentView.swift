@@ -254,6 +254,7 @@ struct ContentView: View {
                             preferredTerminalName: viewModel.preferredTerminal?.name ?? "终端",
                             installedEditors: viewModel.installedEditors,
                             existingGroups: viewModel.existingGroupNames,
+                            isStale: viewModel.staleAliases.contains(host.alias),
                             onToggleMount: { viewModel.toggleMount(host: host) },
                             onForceUnmount: { viewModel.unmount(host: host, force: true) },
                             onTogglePin: { viewModel.togglePin(host: host) },
@@ -443,6 +444,7 @@ private struct HostRowView: View {
     let preferredTerminalName: String
     let installedEditors: [ExternalAppOption]
     let existingGroups: [String]
+    let isStale: Bool
     let onToggleMount: () -> Void
     let onForceUnmount: () -> Void
     let onTogglePin: () -> Void
@@ -691,6 +693,13 @@ private struct HostRowView: View {
             .lineLimit(1)
     }
 
+    private var errorShowsForceUnmount: Bool {
+        if case .error(let msg, _) = status {
+            return msg.contains("卸载") || msg.contains("失效") || msg.contains("占用") || msg.contains("卡死")
+        }
+        return false
+    }
+
     private func errorBanner(message: String, detail: String?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -702,6 +711,15 @@ private struct HostRowView: View {
                     .foregroundColor(.red)
                     .lineLimit(2)
                 Spacer()
+                if isStale || errorShowsForceUnmount {
+                    Button("强制卸载") {
+                        onForceUnmount()
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.red)
+                    .buttonStyle(.link)
+                }
+
                 Button("诊断") {
                     onDiagnose()
                 }
