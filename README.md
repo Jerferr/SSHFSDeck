@@ -118,7 +118,6 @@ SSHFSDeck/
 │   └── test.sh                   # 运行单元测试
 ├── tests/
 │   └── test_parser.swift         # 解析器与挂载参数单元测试
-├── .github/workflows/ci.yml      # GitHub Actions macOS 构建与测试
 ├── LICENSE
 ├── README.md
 └── README.en.md
