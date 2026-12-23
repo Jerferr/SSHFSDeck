@@ -56,6 +56,25 @@ struct HostConfigSheet: View {
                         set: { config.displayName = $0.isEmpty ? nil : $0 }
                     ))
 
+                    VStack(alignment: .leading, spacing: 6) {
+                        TextField("场景组（可选，如 实验室 / 工作）", text: Binding(
+                            get: { config.groupName ?? "" },
+                            set: { config.groupName = $0.isEmpty ? nil : $0 }
+                        ))
+                        if !viewModel.existingGroupNames.isEmpty {
+                            HStack(spacing: 5) {
+                                ForEach(viewModel.existingGroupNames.prefix(5), id: \.self) { g in
+                                    Button(g) {
+                                        config.groupName = g
+                                    }
+                                    .font(.system(size: 10.5))
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                            }
+                        }
+                    }
+
                     TextField("远端目录（留空或 ~ 表示主目录）", text: $config.remotePath)
                         .font(.system(.body, design: .monospaced))
 
@@ -99,6 +118,7 @@ struct HostConfigSheet: View {
                     Toggle("启用 SSH 压缩 (-C)", isOn: $config.compression)
                     Toggle("启动应用时自动挂载", isOn: $config.autoMountOnLaunch)
                     Toggle("置顶为常用主机", isOn: $config.isPinned)
+                    Toggle("在主列表隐藏此主机", isOn: $config.isHidden)
 
                     TextField("额外 -o 参数（逗号分隔，可选）", text: $config.extraOptions)
                         .font(.system(.body, design: .monospaced))

@@ -27,7 +27,11 @@
 
 - **Automatic `~/.ssh/config` sync**: Recursively parses `Include` directives, inherits wildcard `Host *` defaults (OpenSSH first-match-wins semantics), supports multiple aliases, `Port`, `IdentityFile`, and `ProxyJump`, and watches the file for live updates.
 - **Zero-config first-time mount**: Clicking **Mount** on an unconfigured host automatically creates `~/Mounts/<alias>`, persists sensible defaults, and mounts immediately.
-- **Fast mount / unmount workflow**: Syncs live status from `/sbin/mount`, with search, filtering (`All` / `Mounted` / `Pinned`), favorite pinning, quick Finder/Terminal launch, path copy, force unmount, and unmount all.
+- **Fast mount / unmount workflow**: Syncs live status from `/sbin/mount`, with search, filtering (`All` / `Mounted` / `Pinned`), favorite pinning, hide/restore hosts, quick Finder/Terminal/Editor launch, path copy, force unmount, and unmount all.
+- **Auto-detected editors & default apps**: Detects installed terminals (Terminal, iTerm2, Warp, Ghostty, kitty, Alacritty) and editors (VS Code, Cursor, Zed, Windsurf, VSCodium, Sublime Text, Antigravity), configurable in Settings.
+- **Menu Bar scene groups**: Group hosts (e.g. `Lab`, `Work`) and mount/unmount an entire group or all pinned hosts from the menu bar with one click.
+- **Lightweight notifications & disconnect alerts**: Native macOS banner alerts on unexpected disconnects (distinct from manual unmounts) with a one-click **Remount** action.
+- **JSON config import / export**: Back up and migrate preferences and per-host mount settings (no keys or passwords) with one click.
 - **Launchpad + Menu Bar dual entry**: Standard `.app` bundle (~2.6 MB, zero external dependencies) for Launchpad/Spotlight plus an optional minimalist menu bar popover.
 - **Smart error hints & interactive fallback**: Uses `BatchMode=yes` to avoid hanging GUI calls, maps common SSH/SSHFS errors to clear messages, and offers a one-click **Mount in Terminal** action for password or 2FA hosts.
 - **Per-host tuning & live command preview**: Customize remote path (`~` / `~/path` normalized automatically), local mount point, `volname`, `reconnect`, `defer_permissions`, `auto_cache`, `follow_symlinks`, compression (`-C`), auto-mount on launch, and extra `-o` flags.

@@ -250,6 +250,10 @@ struct ContentView: View {
                             isConfigured: viewModel.isConfigured(host.alias),
                             status: viewModel.mountStatuses[host.alias] ?? .unmounted,
                             isErrorExpanded: expandedErrorHost == host.alias,
+                            preferredEditor: viewModel.preferredEditor,
+                            preferredTerminalName: viewModel.preferredTerminal?.name ?? "终端",
+                            installedEditors: viewModel.installedEditors,
+                            existingGroups: viewModel.existingGroupNames,
                             onToggleMount: { viewModel.toggleMount(host: host) },
                             onForceUnmount: { viewModel.unmount(host: host, force: true) },
                             onTogglePin: { viewModel.togglePin(host: host) },
@@ -258,6 +262,19 @@ struct ContentView: View {
                             onOpenFinder: { viewModel.openInFinder(host: host) },
                             onOpenTerminal: {
                                 viewModel.openInTerminal(path: viewModel.effectiveConfig(for: host.alias).expandedLocalMountPath)
+                            },
+                            onOpenEditor: { editor in
+                                viewModel.openInEditor(host: host, editor: editor)
+                            },
+                            onSetGroup: { group in
+                                viewModel.setGroup(for: host, groupName: group)
+                            },
+                            onHideToggle: {
+                                if viewModel.hostConfigs[host.alias]?.isHidden == true {
+                                    viewModel.unhideHost(alias: host.alias)
+                                } else {
+                                    viewModel.hideHost(host)
+                                }
                             },
                             onMountInTerminal: { viewModel.mountInteractivelyInTerminal(host: host) },
                             onCopyPath: { viewModel.copyMountPath(host: host) },
@@ -343,9 +360,21 @@ struct ContentView: View {
                 Circle()
                     .fill(viewModel.mountedCount > 0 ? Color.green : Color.secondary.opacity(0.45))
                     .frame(width: 7, height: 7)
-                Text("已挂载 \(viewModel.mountedCount) / \(viewModel.hosts.count)")
+                Text("已挂载 \(viewModel.mountedCount) / \(viewModel.visibleHosts.count)")
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
+            }
+
+            if !viewModel.hiddenHosts.isEmpty {
+                Button {
+                    viewModel.showSettings = true
+                } label: {
+                    Text("已隐藏 \(viewModel.hiddenHosts.count)")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary.opacity(0.85))
+                }
+                .buttonStyle(.plain)
+                .help("在偏好设置中恢复已隐藏的主机")
             }
 
             Text("·")
@@ -410,6 +439,10 @@ private struct HostRowView: View {
     let isConfigured: Bool
     let status: MountStatus
     let isErrorExpanded: Bool
+    let preferredEditor: ExternalAppOption?
+    let preferredTerminalName: String
+    let installedEditors: [ExternalAppOption]
+    let existingGroups: [String]
     let onToggleMount: () -> Void
     let onForceUnmount: () -> Void
     let onTogglePin: () -> Void
@@ -417,6 +450,9 @@ private struct HostRowView: View {
     let onDiagnose: () -> Void
     let onOpenFinder: () -> Void
     let onOpenTerminal: () -> Void
+    let onOpenEditor: (ExternalAppOption?) -> Void
+    let onSetGroup: (String?) -> Void
+    let onHideToggle: () -> Void
     let onMountInTerminal: () -> Void
     let onCopyPath: () -> Void
     let onToggleErrorDetail: () -> Void
@@ -441,6 +477,10 @@ private struct HostRowView: View {
                             badge("手动", tint: .purple)
                         } else if !isConfigured && !status.isMounted {
                             badge("首次自动配置", tint: .blue)
+                        }
+
+                        if let group = config.trimmedGroupName {
+                            badge(group, tint: .teal)
                         }
 
                         if let jump = host.proxyJump, !jump.isEmpty {
@@ -472,7 +512,12 @@ private struct HostRowView: View {
                 HStack(spacing: 6) {
                     if status.isMounted {
                         iconAction(systemName: "folder", help: "在访达中打开", action: onOpenFinder)
-                        iconAction(systemName: "terminal", help: "在此目录打开终端", action: onOpenTerminal)
+                        iconAction(systemName: "terminal", help: "用 \(preferredTerminalName) 打开", action: onOpenTerminal)
+                        if let editor = preferredEditor {
+                            iconAction(systemName: "chevron.left.forwardslash.chevron.right", help: "用 \(editor.name) 打开", action: {
+                                onOpenEditor(editor)
+                            })
+                        }
                         iconAction(systemName: "doc.on.doc", help: "复制挂载路径", action: onCopyPath)
                     }
 
@@ -494,11 +539,46 @@ private struct HostRowView: View {
                         Button("连接诊断与认证向导…", action: onDiagnose)
                         Button("在终端交互式挂载", action: onMountInTerminal)
                         Button("复制本地路径", action: onCopyPath)
+
+                        if !existingGroups.isEmpty {
+                            Menu("场景组") {
+                                ForEach(existingGroups, id: \.self) { group in
+                                    Button {
+                                        onSetGroup(group)
+                                    } label: {
+                                        if config.trimmedGroupName == group {
+                                            Label(group, systemImage: "checkmark")
+                                        } else {
+                                            Text(group)
+                                        }
+                                    }
+                                }
+                                if config.trimmedGroupName != nil {
+                                    Divider()
+                                    Button("移出场景组") {
+                                        onSetGroup(nil)
+                                    }
+                                }
+                            }
+                        }
+
                         if status.isMounted {
                             Divider()
                             Button("在访达中打开", action: onOpenFinder)
-                            Button("在终端中打开", action: onOpenTerminal)
+                            Button("用 \(preferredTerminalName) 打开", action: onOpenTerminal)
+                            if !installedEditors.isEmpty {
+                                Menu("用编辑器打开") {
+                                    ForEach(installedEditors) { editor in
+                                        Button(editor.name) {
+                                            onOpenEditor(editor)
+                                        }
+                                    }
+                                }
+                            }
                             Button("强制卸载", role: .destructive, action: onForceUnmount)
+                        } else {
+                            Divider()
+                            Button(config.isHidden ? "取消隐藏" : "隐藏此主机", action: onHideToggle)
                         }
                     } label: {
                         Image(systemName: "ellipsis")

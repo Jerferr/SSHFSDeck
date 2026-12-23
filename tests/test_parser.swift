@@ -90,6 +90,56 @@ struct TestMain {
         assertTrue(!backend.backendName.isEmpty, "backendName should not be empty")
         assertTrue(backend.isReady == (backend.sshfsPath != nil), "isReady should match sshfsPath presence")
 
+        // Verify v1.0 JSON backward compatibility (missing v1.1 fields)
+        let legacyHostJSON = """
+        {
+          "alias": "legacy-box",
+          "localMountPath": "/tmp/legacy-box",
+          "remotePath": "",
+          "volumeName": "legacy-box",
+          "autoReconnect": true,
+          "deferPermissions": true,
+          "autoCache": true,
+          "followSymlinks": false,
+          "compression": false,
+          "extraOptions": "",
+          "isPinned": false,
+          "autoMountOnLaunch": false,
+          "isManual": false
+        }
+        """.data(using: .utf8)!
+        let decodedHost = try! JSONDecoder().decode(HostMountConfig.self, from: legacyHostJSON)
+        assertTrue(!decodedHost.isHidden, "legacy host should default isHidden=false")
+        assertTrue(decodedHost.trimmedGroupName == nil, "legacy host should default groupName=nil")
+
+        let legacyPrefsJSON = """
+        {
+          "defaultMountRoot": "~/Mounts",
+          "sshConfigPath": "~/.ssh/config",
+          "customSSHFSPath": "",
+          "showMenuBarExtra": true,
+          "checkIntervalSeconds": 4.0
+        }
+        """.data(using: .utf8)!
+        let decodedPrefs = try! JSONDecoder().decode(AppPreferences.self, from: legacyPrefsJSON)
+        assertTrue(decodedPrefs.defaultTerminalID == "terminal", "legacy prefs defaultTerminalID")
+        assertTrue(decodedPrefs.defaultEditorID == "auto", "legacy prefs defaultEditorID")
+        assertTrue(decodedPrefs.enableNotifications, "legacy prefs enableNotifications")
+        assertTrue(!decodedPrefs.notifyOnMountSuccess, "legacy prefs notifyOnMountSuccess")
+
+        // Verify ExportedConfig JSON round-trip
+        var sampleCfg = HostMountConfig.makeDefault(for: "lab-gpu", mountRoot: "~/Mounts")
+        sampleCfg.groupName = "实验室"
+        sampleCfg.isHidden = true
+        let exportPayload = ExportedConfig(preferences: decodedPrefs, hostConfigs: ["lab-gpu": sampleCfg])
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        let roundTrip = try! dec.decode(ExportedConfig.self, from: enc.encode(exportPayload))
+        assertTrue(roundTrip.hostConfigs["lab-gpu"]?.trimmedGroupName == "实验室", "round-trip groupName")
+        assertTrue(roundTrip.hostConfigs["lab-gpu"]?.isHidden == true, "round-trip isHidden")
+
         // Verify friendly error mapping
         let permErr = MountEngine.friendlyError(exitCode: 1, rawOutput: "Permission denied (publickey).")
         assertTrue(permErr.summary.contains("认证失败"), "friendly auth error")

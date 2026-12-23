@@ -38,7 +38,15 @@
   - 未配置过的服务器直接标记「首次自动配置」，点击 **挂载** 自动创建本地目录（默认 `~/Mounts/<别名>`）、写入默认参数并立即连接。
 - **快捷挂载 / 解挂管理**：
   - 实时通过系统 `/sbin/mount` 同步真实挂载状态（即使在终端或访达中操作也能即时反映）。
-  - 支持 **搜索**、**筛选**（`全部` / `已挂载` / `常用`）、**星标置顶**、**在访达中打开**、**在终端中打开**、**复制路径**、**强制卸载** 与 **全部卸载**。
+  - 支持 **搜索**、**筛选**（`全部` / `已挂载` / `常用`）、**星标置顶**、**隐藏/恢复指定主机**（过滤 `github.com`、纯跳板机等）、**在访达中打开**、**在终端中打开**、**用编辑器打开**、**复制路径**、**强制卸载** 与 **全部卸载**。
+- **自动检测编辑器 & 默认打开方式**：
+  - 自动扫描本机已安装的终端（Terminal / iTerm2 / Warp / Ghostty / kitty / Alacritty）与编辑器（VS Code / Cursor / Zed / Windsurf / VSCodium / Sublime Text / Antigravity），可在「偏好设置」中自定义默认终端与默认编辑器。
+- **菜单栏场景模式（一键挂载组）**：
+  - 支持为服务器分配「场景组」（如 `实验室` / `工作`），菜单栏一键挂载/卸载整个场景组或全部常用主机。
+- **轻量系统通知 & 掉线提醒**：
+  - 意外掉线（区别于手动卸载）时推送 macOS 原生通知，支持点击通知上的 **「重新挂载」** 按钮一键重连（可在设置中关闭）。
+- **配置导入 / 导出（JSON）**：
+  - 支持导出与导入全部偏好及主机挂载配置（不含私钥/密码），换机迁移无缝衔接。
 - **双入口体验**：
   - 标准 `.app` 应用，可直接放入 `/Applications`，通过 **启动台（Launchpad）** 或 **Spotlight** 快速打开。
   - 内置简约菜单栏图标（可在设置中关闭），随时一键挂载/卸载。
@@ -101,10 +109,12 @@ open "/Applications/SSHFS Deck.app"
 SSHFSDeck/
 ├── Sources/SSHFSDeck/
 │   ├── App.swift                 # 应用入口、单窗口与菜单栏 Extra
-│   ├── AppViewModel.swift        # 状态管理、文件监听与挂载调度
+│   ├── AppLauncher.swift         # 自动检测并调用终端 / 编辑器打开
+│   ├── AppViewModel.swift        # 状态管理、文件监听、通知与导入导出
 │   ├── ConfigStore.swift         # 本地 JSON 配置持久化
-│   ├── Models.swift              # 数据模型定义
+│   ├── Models.swift              # 数据模型定义（向后兼容旧版配置）
 │   ├── MountEngine.swift         # 后端检测、sshfs 挂载与卸载引擎
+│   ├── NotificationManager.swift # macOS 原生系统通知与掉线重连操作
 │   ├── SSHConfigParser.swift     # OpenSSH 配置解析器（支持 Include / 通配符）
 │   └── Views/
 │       ├── ContentView.swift     # 主窗口界面（含缺依赖引导横幅）

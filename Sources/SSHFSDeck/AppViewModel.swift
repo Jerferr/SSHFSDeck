@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 final class AppViewModel: ObservableObject {
@@ -18,6 +19,9 @@ final class AppViewModel: ObservableObject {
         hasHomebrew: false,
         detailMessage: ""
     )
+
+    @Published var installedTerminals: [ExternalAppOption] = []
+    @Published var installedEditors: [ExternalAppOption] = []
 
     @Published var searchText: String = ""
     @Published var selectedFilter: HostFilter = .all
@@ -39,11 +43,26 @@ final class AppViewModel: ObservableObject {
     private var toastClearTask: Task<Void, Never>?
     private var configWatchSource: DispatchSourceFileSystemObject?
     private var didAutoMount = false
+    private var userInitiatedUnmounts = Set<String>()
 
     init() {
         let saved = store.load()
         self.preferences = saved.preferences
         self.hostConfigs = saved.hostConfigs
+        self.installedTerminals = AppLauncher.detectTerminals()
+        self.installedEditors = AppLauncher.detectEditors()
+
+        NotificationManager.shared.configure()
+        NotificationManager.shared.onRemountRequested = { [weak self] alias in
+            Task { @MainActor [weak self] in
+                guard let self, let host = self.hosts.first(where: { $0.alias == alias }) else { return }
+                self.mount(host: host)
+            }
+        }
+        if self.preferences.enableNotifications {
+            NotificationManager.shared.requestAuthorizationIfNeeded()
+        }
+
         refreshAll(initialLaunch: true)
         setupPolling()
         setupWakeObserver()
@@ -62,13 +81,54 @@ final class AppViewModel: ObservableObject {
         store.configFileURL.path
     }
 
+    var visibleHosts: [SSHHostEntry] {
+        hosts.filter { host in
+            if mountStatuses[host.alias]?.isMounted == true { return true }
+            return hostConfigs[host.alias]?.isHidden != true
+        }
+    }
+
+    var hiddenHosts: [SSHHostEntry] {
+        hosts.filter { hostConfigs[$0.alias]?.isHidden == true }
+    }
+
     var mountedCount: Int {
         hosts.filter { mountStatuses[$0.alias]?.isMounted == true }.count
     }
 
+    var pinnedHosts: [SSHHostEntry] {
+        visibleHosts.filter { hostConfigs[$0.alias]?.isPinned == true }
+    }
+
+    var sceneGroups: [(name: String, hosts: [SSHHostEntry], mountedCount: Int)] {
+        var map: [String: [SSHHostEntry]] = [:]
+        for host in visibleHosts {
+            guard let group = hostConfigs[host.alias]?.trimmedGroupName else { continue }
+            map[group, default: []].append(host)
+        }
+        return map.keys.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }.map { key in
+            let list = map[key] ?? []
+            let active = list.filter { mountStatuses[$0.alias]?.isMounted == true }.count
+            return (name: key, hosts: list, mountedCount: active)
+        }
+    }
+
+    var existingGroupNames: [String] {
+        let names = Set(hostConfigs.values.compactMap(\.trimmedGroupName))
+        return names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    var preferredEditor: ExternalAppOption? {
+        AppLauncher.resolveEditor(preferredID: preferences.defaultEditorID, installed: installedEditors)
+    }
+
+    var preferredTerminal: ExternalAppOption? {
+        AppLauncher.resolveTerminal(preferredID: preferences.defaultTerminalID, installed: installedTerminals)
+    }
+
     var filteredHosts: [SSHHostEntry] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered = hosts.filter { host in
+        let filtered = visibleHosts.filter { host in
             let status = mountStatuses[host.alias] ?? .unmounted
             let cfg = hostConfigs[host.alias]
 
@@ -87,6 +147,7 @@ final class AppViewModel: ObservableObject {
                 host.hostName ?? "",
                 host.user ?? "",
                 cfg?.displayName ?? "",
+                cfg?.trimmedGroupName ?? "",
                 cfg?.compactLocalMountPath ?? "",
                 host.otherAliases.joined(separator: " ")
             ]
@@ -107,7 +168,7 @@ final class AppViewModel: ObservableObject {
     }
 
     var menuBarHosts: [SSHHostEntry] {
-        let sorted = hosts.sorted { a, b in
+        let sorted = visibleHosts.sorted { a, b in
             let aMounted = mountStatuses[a.alias]?.isMounted == true
             let bMounted = mountStatuses[b.alias]?.isMounted == true
             if aMounted != bMounted { return aMounted }
@@ -203,8 +264,23 @@ final class AppViewModel: ObservableObject {
             let stdPath = cfg.expandedLocalMountPath
             if let source = activeMounts[stdPath] {
                 mountStatuses[alias] = .mounted(source: source)
+                userInitiatedUnmounts.remove(alias)
             } else if case .mounted = existing {
                 mountStatuses[alias] = .unmounted
+                if userInitiatedUnmounts.contains(alias) {
+                    userInitiatedUnmounts.remove(alias)
+                } else {
+                    let name = displayTitle(for: host)
+                    appendLog(host: alias, level: .warning, message: "检测到连接意外断开：\(cfg.compactLocalMountPath)")
+                    showToast("\(name) 已断开连接")
+                    if preferences.enableNotifications {
+                        NotificationManager.shared.sendDisconnected(
+                            alias: alias,
+                            displayName: name,
+                            mountPath: cfg.compactLocalMountPath
+                        )
+                    }
+                }
             }
         }
     }
@@ -268,7 +344,14 @@ final class AppViewModel: ObservableObject {
                     self.hostConfigs[alias] = cfg
                     self.persist()
                     self.appendLog(host: alias, level: .success, message: "已挂载到 \(cfg.compactLocalMountPath)")
-                    self.showToast(wasFirstTime ? "已自动配置并挂载 \(self.displayTitle(for: host))" : "已挂载 \(self.displayTitle(for: host))")
+                    let title = self.displayTitle(for: host)
+                    self.showToast(wasFirstTime ? "已自动配置并挂载 \(title)" : "已挂载 \(title)")
+                    if self.preferences.enableNotifications && self.preferences.notifyOnMountSuccess {
+                        NotificationManager.shared.sendMounted(
+                            displayName: title,
+                            mountPath: cfg.compactLocalMountPath
+                        )
+                    }
                 case .failure(let err):
                     self.mountStatuses[alias] = .error(message: err.summary, detail: err.detail)
                     self.appendLog(host: alias, level: .error, message: "\(err.summary)\(err.detail.map { " — \($0)" } ?? "")")
@@ -280,6 +363,7 @@ final class AppViewModel: ObservableObject {
     func unmount(host: SSHHostEntry, force: Bool = false) {
         let alias = host.alias
         let cfg = effectiveConfig(for: alias)
+        userInitiatedUnmounts.insert(alias)
         mountStatuses[alias] = .unmounting
 
         Task.detached(priority: .userInitiated) {
@@ -288,9 +372,11 @@ final class AppViewModel: ObservableObject {
                 switch result {
                 case .success:
                     self.mountStatuses[alias] = .unmounted
+                    self.userInitiatedUnmounts.remove(alias)
                     self.appendLog(host: alias, level: .info, message: force ? "已强制卸载 \(cfg.compactLocalMountPath)" : "已卸载 \(cfg.compactLocalMountPath)")
                     self.showToast("已卸载 \(self.displayTitle(for: host))")
                 case .failure(let err):
+                    self.userInitiatedUnmounts.remove(alias)
                     self.mountStatuses[alias] = .error(message: err.summary, detail: err.detail)
                     self.appendLog(host: alias, level: .error, message: "\(err.summary)\(err.detail.map { " — \($0)" } ?? "")")
                 }
@@ -302,6 +388,79 @@ final class AppViewModel: ObservableObject {
         let mountedHosts = hosts.filter { mountStatuses[$0.alias]?.isMounted == true }
         for host in mountedHosts {
             unmount(host: host, force: force)
+        }
+    }
+
+    func mountPinnedHosts() {
+        let targets = pinnedHosts.filter { !(mountStatuses[$0.alias]?.isMounted == true) && !(mountStatuses[$0.alias]?.isBusy == true) }
+        guard !targets.isEmpty else {
+            showToast("常用主机均已挂载")
+            return
+        }
+        for host in targets {
+            mount(host: host)
+        }
+    }
+
+    func toggleSceneGroup(_ groupName: String) {
+        guard let group = sceneGroups.first(where: { $0.name == groupName }) else { return }
+        if group.mountedCount == group.hosts.count && !group.hosts.isEmpty {
+            for host in group.hosts where mountStatuses[host.alias]?.isMounted == true {
+                unmount(host: host, force: false)
+            }
+            showToast("正在卸载场景组「\(groupName)」")
+        } else {
+            let toMount = group.hosts.filter { !(mountStatuses[$0.alias]?.isMounted == true) && !(mountStatuses[$0.alias]?.isBusy == true) }
+            for host in toMount {
+                mount(host: host)
+            }
+            showToast("正在挂载场景组「\(groupName)」")
+        }
+    }
+
+    func setGroup(for host: SSHHostEntry, groupName: String?) {
+        var cfg = effectiveConfig(for: host.alias)
+        let clean = groupName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        cfg.groupName = (clean?.isEmpty == true) ? nil : clean
+        hostConfigs[host.alias] = cfg
+        persist()
+        if let clean, !clean.isEmpty {
+            showToast("已将 \(displayTitle(for: host)) 加入「\(clean)」")
+        } else {
+            showToast("已将 \(displayTitle(for: host)) 移出场景组")
+        }
+    }
+
+    func hideHost(_ host: SSHHostEntry) {
+        guard mountStatuses[host.alias]?.isMounted != true else {
+            showToast("请先卸载该主机再隐藏")
+            return
+        }
+        var cfg = effectiveConfig(for: host.alias)
+        cfg.isHidden = true
+        hostConfigs[host.alias] = cfg
+        persist()
+        showToast("已隐藏 \(displayTitle(for: host))，可在「偏好设置」中恢复")
+    }
+
+    func unhideHost(alias: String) {
+        guard var cfg = hostConfigs[alias] else { return }
+        cfg.isHidden = false
+        hostConfigs[alias] = cfg
+        persist()
+        showToast("已恢复显示 \(alias)")
+    }
+
+    func unhideAllHosts() {
+        var changed = false
+        for (alias, var cfg) in hostConfigs where cfg.isHidden {
+            cfg.isHidden = false
+            hostConfigs[alias] = cfg
+            changed = true
+        }
+        if changed {
+            persist()
+            showToast("已恢复全部隐藏主机")
         }
     }
 
@@ -374,6 +533,9 @@ final class AppViewModel: ObservableObject {
         guard newPrefs != oldPrefs else { return }
         preferences = newPrefs
         persist()
+        if newPrefs.enableNotifications && !oldPrefs.enableNotifications {
+            NotificationManager.shared.requestAuthorizationIfNeeded()
+        }
         if newPrefs.checkIntervalSeconds != oldPrefs.checkIntervalSeconds {
             setupPolling()
         }
@@ -393,29 +555,90 @@ final class AppViewModel: ObservableObject {
     }
 
     func openInTerminal(path: String) {
-        let quoted = MountEngine.shellQuote(path)
-        let script = """
-        tell application "Terminal"
-            activate
-            do script "cd \(quoted)"
-        end tell
-        """
-        runAppleScript(script)
+        AppLauncher.openDirectoryInTerminal(
+            path: path,
+            preferredID: preferences.defaultTerminalID,
+            installed: installedTerminals
+        )
+    }
+
+    func openInEditor(host: SSHHostEntry, editor: ExternalAppOption? = nil) {
+        guard let targetEditor = editor ?? preferredEditor else {
+            showToast("未检测到可用编辑器，请在「偏好设置」中配置")
+            return
+        }
+        let path = effectiveConfig(for: host.alias).expandedLocalMountPath
+        AppLauncher.openDirectoryInEditor(path: path, editor: targetEditor)
     }
 
     func openCommandInTerminal(_ command: String, logHost: String? = nil, notice: String? = nil) {
-        let escapedCmd = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let script = """
-        tell application "Terminal"
-            activate
-            do script "\(escapedCmd)"
-        end tell
-        """
-        runAppleScript(script)
+        AppLauncher.runCommandInTerminal(
+            command: command,
+            preferredID: preferences.defaultTerminalID,
+            installed: installedTerminals
+        )
         if let notice {
             showToast(notice)
         }
         appendLog(host: logHost, level: .info, message: "已在终端启动命令：\(command)")
+    }
+
+    func refreshInstalledApps() {
+        installedTerminals = AppLauncher.detectTerminals()
+        installedEditors = AppLauncher.detectEditors()
+    }
+
+    func exportConfigToFile() {
+        let panel = NSSavePanel()
+        panel.title = "导出 SSHFS Deck 配置"
+        panel.nameFieldStringValue = "sshfs-deck-config.json"
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let payload = ExportedConfig(preferences: preferences, hostConfigs: hostConfigs)
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(payload)
+            try data.write(to: url, options: .atomic)
+            showToast("已导出配置至 \(url.lastPathComponent)")
+            appendLog(host: nil, level: .success, message: "已导出配置：\(url.lastPathComponent)")
+        } catch {
+            showToast("导出失败：\(error.localizedDescription)")
+            appendLog(host: nil, level: .error, message: "导出配置失败：\(error.localizedDescription)")
+        }
+    }
+
+    func importConfigFromFile() {
+        let panel = NSOpenPanel()
+        panel.title = "导入 SSHFS Deck 配置"
+        panel.allowedContentTypes = [.json]
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try Data(contentsOf: url)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let imported = try decoder.decode(ExportedConfig.self, from: data)
+            self.preferences = imported.preferences
+            for (alias, cfg) in imported.hostConfigs {
+                self.hostConfigs[alias] = cfg
+            }
+            persist()
+            setupPolling()
+            setupConfigFileWatcher()
+            refreshAll()
+            showToast("已导入 \(imported.hostConfigs.count) 台主机配置")
+            appendLog(host: nil, level: .success, message: "已导入 \(imported.hostConfigs.count) 台主机配置（\(url.lastPathComponent)）")
+        } catch {
+            showToast("导入失败：JSON 格式无效")
+            appendLog(host: nil, level: .error, message: "导入配置失败：\(error.localizedDescription)")
+        }
     }
 
     func installDependenciesInTerminal(useMacFuse: Bool = false) {
@@ -559,12 +782,5 @@ final class AppViewModel: ObservableObject {
         }
         source.resume()
         configWatchSource = source
-    }
-
-    private func runAppleScript(_ source: String) {
-        var error: NSDictionary?
-        if let script = NSAppleScript(source: source) {
-            script.executeAndReturnError(&error)
-        }
     }
 }

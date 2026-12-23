@@ -66,6 +66,8 @@ struct HostMountConfig: Codable, Equatable {
     var compression: Bool
     var extraOptions: String
     var isPinned: Bool
+    var isHidden: Bool
+    var groupName: String?
     var autoMountOnLaunch: Bool
     var isManual: Bool
     var manualHostName: String?
@@ -73,6 +75,77 @@ struct HostMountConfig: Codable, Equatable {
     var manualPort: Int?
     var manualIdentityFile: String?
     var lastMountedAt: Date?
+
+    init(
+        alias: String,
+        displayName: String? = nil,
+        localMountPath: String,
+        remotePath: String = "",
+        volumeName: String,
+        autoReconnect: Bool = true,
+        deferPermissions: Bool = true,
+        autoCache: Bool = true,
+        followSymlinks: Bool = false,
+        compression: Bool = false,
+        extraOptions: String = "",
+        isPinned: Bool = false,
+        isHidden: Bool = false,
+        groupName: String? = nil,
+        autoMountOnLaunch: Bool = false,
+        isManual: Bool = false,
+        manualHostName: String? = nil,
+        manualUser: String? = nil,
+        manualPort: Int? = nil,
+        manualIdentityFile: String? = nil,
+        lastMountedAt: Date? = nil
+    ) {
+        self.alias = alias
+        self.displayName = displayName
+        self.localMountPath = localMountPath
+        self.remotePath = remotePath
+        self.volumeName = volumeName
+        self.autoReconnect = autoReconnect
+        self.deferPermissions = deferPermissions
+        self.autoCache = autoCache
+        self.followSymlinks = followSymlinks
+        self.compression = compression
+        self.extraOptions = extraOptions
+        self.isPinned = isPinned
+        self.isHidden = isHidden
+        self.groupName = groupName
+        self.autoMountOnLaunch = autoMountOnLaunch
+        self.isManual = isManual
+        self.manualHostName = manualHostName
+        self.manualUser = manualUser
+        self.manualPort = manualPort
+        self.manualIdentityFile = manualIdentityFile
+        self.lastMountedAt = lastMountedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        alias = try c.decode(String.self, forKey: .alias)
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName)
+        localMountPath = try c.decode(String.self, forKey: .localMountPath)
+        remotePath = try c.decodeIfPresent(String.self, forKey: .remotePath) ?? ""
+        volumeName = try c.decodeIfPresent(String.self, forKey: .volumeName) ?? alias
+        autoReconnect = try c.decodeIfPresent(Bool.self, forKey: .autoReconnect) ?? true
+        deferPermissions = try c.decodeIfPresent(Bool.self, forKey: .deferPermissions) ?? true
+        autoCache = try c.decodeIfPresent(Bool.self, forKey: .autoCache) ?? true
+        followSymlinks = try c.decodeIfPresent(Bool.self, forKey: .followSymlinks) ?? false
+        compression = try c.decodeIfPresent(Bool.self, forKey: .compression) ?? false
+        extraOptions = try c.decodeIfPresent(String.self, forKey: .extraOptions) ?? ""
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        isHidden = try c.decodeIfPresent(Bool.self, forKey: .isHidden) ?? false
+        groupName = try c.decodeIfPresent(String.self, forKey: .groupName)
+        autoMountOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoMountOnLaunch) ?? false
+        isManual = try c.decodeIfPresent(Bool.self, forKey: .isManual) ?? false
+        manualHostName = try c.decodeIfPresent(String.self, forKey: .manualHostName)
+        manualUser = try c.decodeIfPresent(String.self, forKey: .manualUser)
+        manualPort = try c.decodeIfPresent(Int.self, forKey: .manualPort)
+        manualIdentityFile = try c.decodeIfPresent(String.self, forKey: .manualIdentityFile)
+        lastMountedAt = try c.decodeIfPresent(Date.self, forKey: .lastMountedAt)
+    }
 
     static func makeDefault(for alias: String, mountRoot: String) -> HostMountConfig {
         let safeName = alias.replacingOccurrences(of: "/", with: "_")
@@ -82,25 +155,16 @@ struct HostMountConfig: Codable, Equatable {
         let fullMountPath = (rootExpanded as NSString).appendingPathComponent(safeName)
         return HostMountConfig(
             alias: alias,
-            displayName: nil,
             localMountPath: fullMountPath,
-            remotePath: "",
-            volumeName: safeName,
-            autoReconnect: true,
-            deferPermissions: true,
-            autoCache: true,
-            followSymlinks: false,
-            compression: false,
-            extraOptions: "",
-            isPinned: false,
-            autoMountOnLaunch: false,
-            isManual: false,
-            manualHostName: nil,
-            manualUser: nil,
-            manualPort: nil,
-            manualIdentityFile: nil,
-            lastMountedAt: nil
+            volumeName: safeName
         )
+    }
+
+    var trimmedGroupName: String? {
+        guard let g = groupName?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty else {
+            return nil
+        }
+        return g
     }
 
     var expandedLocalMountPath: String {
@@ -140,14 +204,57 @@ struct AppPreferences: Codable, Equatable {
     var customSSHFSPath: String
     var showMenuBarExtra: Bool
     var checkIntervalSeconds: Double
+    var defaultTerminalID: String
+    var defaultEditorID: String
+    var enableNotifications: Bool
+    var notifyOnMountSuccess: Bool
 
     static let `default` = AppPreferences(
         defaultMountRoot: "~/Mounts",
         sshConfigPath: "~/.ssh/config",
         customSSHFSPath: "",
         showMenuBarExtra: true,
-        checkIntervalSeconds: 4.0
+        checkIntervalSeconds: 4.0,
+        defaultTerminalID: "terminal",
+        defaultEditorID: "auto",
+        enableNotifications: true,
+        notifyOnMountSuccess: false
     )
+
+    init(
+        defaultMountRoot: String,
+        sshConfigPath: String,
+        customSSHFSPath: String,
+        showMenuBarExtra: Bool,
+        checkIntervalSeconds: Double,
+        defaultTerminalID: String = "terminal",
+        defaultEditorID: String = "auto",
+        enableNotifications: Bool = true,
+        notifyOnMountSuccess: Bool = false
+    ) {
+        self.defaultMountRoot = defaultMountRoot
+        self.sshConfigPath = sshConfigPath
+        self.customSSHFSPath = customSSHFSPath
+        self.showMenuBarExtra = showMenuBarExtra
+        self.checkIntervalSeconds = checkIntervalSeconds
+        self.defaultTerminalID = defaultTerminalID
+        self.defaultEditorID = defaultEditorID
+        self.enableNotifications = enableNotifications
+        self.notifyOnMountSuccess = notifyOnMountSuccess
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        defaultMountRoot = try c.decodeIfPresent(String.self, forKey: .defaultMountRoot) ?? "~/Mounts"
+        sshConfigPath = try c.decodeIfPresent(String.self, forKey: .sshConfigPath) ?? "~/.ssh/config"
+        customSSHFSPath = try c.decodeIfPresent(String.self, forKey: .customSSHFSPath) ?? ""
+        showMenuBarExtra = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarExtra) ?? true
+        checkIntervalSeconds = try c.decodeIfPresent(Double.self, forKey: .checkIntervalSeconds) ?? 4.0
+        defaultTerminalID = try c.decodeIfPresent(String.self, forKey: .defaultTerminalID) ?? "terminal"
+        defaultEditorID = try c.decodeIfPresent(String.self, forKey: .defaultEditorID) ?? "auto"
+        enableNotifications = try c.decodeIfPresent(Bool.self, forKey: .enableNotifications) ?? true
+        notifyOnMountSuccess = try c.decodeIfPresent(Bool.self, forKey: .notifyOnMountSuccess) ?? false
+    }
 
     var expandedMountRoot: String {
         (defaultMountRoot as NSString).expandingTildeInPath
@@ -159,9 +266,24 @@ struct AppPreferences: Codable, Equatable {
 }
 
 struct PersistedState: Codable {
-    var version: Int = 1
+    var version: Int = 2
     var preferences: AppPreferences = .default
     var hostConfigs: [String: HostMountConfig] = [:]
+}
+
+struct ExportedConfig: Codable {
+    var version: Int = 2
+    var exportedAt: Date = Date()
+    var preferences: AppPreferences
+    var hostConfigs: [String: HostMountConfig]
+}
+
+struct ExternalAppOption: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let bundleID: String
+    let url: URL
+    let supportsCommandExecution: Bool
 }
 
 struct BackendInfo: Equatable {

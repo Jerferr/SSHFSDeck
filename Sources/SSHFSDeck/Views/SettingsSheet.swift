@@ -47,14 +47,70 @@ struct SettingsSheet: View {
                         .font(.system(.body, design: .monospaced))
                 }
 
-                Section("界面与行为") {
+                Section("默认打开方式") {
+                    Picker("默认终端", selection: $prefs.defaultTerminalID) {
+                        ForEach(viewModel.installedTerminals) { term in
+                            Text(term.name).tag(term.id)
+                        }
+                    }
+
+                    Picker("默认编辑器", selection: $prefs.defaultEditorID) {
+                        Text("自动（优先已安装）").tag("auto")
+                        ForEach(viewModel.installedEditors) { editor in
+                            Text(editor.name).tag(editor.id)
+                        }
+                        Divider()
+                        Text("不显示快捷按钮").tag("none")
+                    }
+
+                    HStack {
+                        Text(detectedAppsSummary)
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Button("重新扫描应用") {
+                            viewModel.refreshInstalledApps()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                Section("界面与通知") {
                     Toggle("显示菜单栏快捷图标", isOn: $prefs.showMenuBarExtra)
+                    Toggle("意外掉线时发送系统通知", isOn: $prefs.enableNotifications)
+                    Toggle("挂载成功时也发送通知", isOn: $prefs.notifyOnMountSuccess)
+                        .disabled(!prefs.enableNotifications)
                     HStack {
                         Text("状态检测间隔（秒）")
                         Spacer()
                         Stepper(value: $prefs.checkIntervalSeconds, in: 2...30, step: 1) {
                             Text("\(Int(prefs.checkIntervalSeconds)) 秒")
                                 .monospacedDigit()
+                        }
+                    }
+                }
+
+                if !viewModel.hiddenHosts.isEmpty {
+                    Section("已隐藏主机（\(viewModel.hiddenHosts.count)）") {
+                        ForEach(viewModel.hiddenHosts) { host in
+                            HStack {
+                                Text(host.alias)
+                                    .font(.system(size: 12, weight: .medium))
+                                Text(host.endpointDisplay)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                Button("恢复显示") {
+                                    viewModel.unhideHost(alias: host.alias)
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                        if viewModel.hiddenHosts.count >= 2 {
+                            Button("全部恢复显示") {
+                                viewModel.unhideAllHosts()
+                            }
+                            .controlSize(.small)
                         }
                     }
                 }
@@ -115,7 +171,15 @@ struct SettingsSheet: View {
                 }
 
                 Section("数据与文件") {
-                    HStack {
+                    HStack(spacing: 8) {
+                        Button("导出配置 (JSON)…") {
+                            viewModel.exportConfigToFile()
+                        }
+                        Button("导入配置 (JSON)…") {
+                            viewModel.importConfigFromFile()
+                        }
+                    }
+                    HStack(spacing: 8) {
                         Button("在访达中显示 config.json") {
                             viewModel.revealAppConfigInFinder()
                         }
@@ -127,7 +191,11 @@ struct SettingsSheet: View {
             }
             .formStyle(.grouped)
         }
-        .frame(width: 490, height: 500)
+        .frame(width: 520, height: 610)
+    }
+
+    private var detectedAppsSummary: String {
+        "已检测：\(viewModel.installedTerminals.count) 个终端，\(viewModel.installedEditors.count) 个编辑器"
     }
 
     private func pickMountRoot() {
