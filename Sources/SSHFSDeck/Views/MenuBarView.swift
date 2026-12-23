@@ -11,9 +11,14 @@ struct MenuBarView: View {
                 Text("SSHFS Deck")
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
-                Text("已挂载 \(viewModel.mountedCount)")
+                Text("在线 \(viewModel.mountedCount)")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
+                if viewModel.degradedCount > 0 {
+                    Text("· 掉线 \(viewModel.degradedCount)")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.orange)
+                }
             }
             .padding(.horizontal, 12)
             .padding(.top, 10)
@@ -54,49 +59,72 @@ struct MenuBarView: View {
                                                 .foregroundColor(.teal)
                                         }
                                     }
-                                    Text(status.isMounted ? viewModel.effectiveConfig(for: host.alias).compactLocalMountPath : host.endpointDisplay)
+                                    Text(status.isDegraded ? "已掉线 · 挂载点残留" : (status.isMounted ? viewModel.effectiveConfig(for: host.alias).compactLocalMountPath : host.endpointDisplay))
                                         .font(.system(size: 10, design: .monospaced))
-                                        .foregroundColor(.secondary)
+                                        .foregroundColor(status.isDegraded ? .orange : .secondary)
                                         .lineLimit(1)
                                 }
 
                                 Spacer()
 
-                                if status.isMounted {
-                                    if let editor = viewModel.preferredEditor {
+                                if status.isDegraded {
+                                    Button {
+                                        viewModel.reconnect(host: host)
+                                    } label: {
+                                        Text("重连")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .frame(width: 34)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.orange)
+                                    .controlSize(.mini)
+
+                                    Button {
+                                        viewModel.unmount(host: host, force: true)
+                                    } label: {
+                                        Text("卸载")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .frame(width: 34)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                } else {
+                                    if status.isMounted {
+                                        if let editor = viewModel.preferredEditor {
+                                            Button {
+                                                viewModel.openInEditor(host: host, editor: editor)
+                                            } label: {
+                                                Image(systemName: "chevron.left.forwardslash.chevron.right")
+                                                    .font(.system(size: 10))
+                                            }
+                                            .buttonStyle(.borderless)
+                                            .help("用 \(editor.name) 打开")
+                                        }
                                         Button {
-                                            viewModel.openInEditor(host: host, editor: editor)
+                                            viewModel.openInFinder(host: host)
                                         } label: {
-                                            Image(systemName: "chevron.left.forwardslash.chevron.right")
-                                                .font(.system(size: 10))
+                                            Image(systemName: "folder")
+                                                .font(.system(size: 11))
                                         }
                                         .buttonStyle(.borderless)
-                                        .help("用 \(editor.name) 打开")
+                                        .help("在访达中打开")
                                     }
-                                    Button {
-                                        viewModel.openInFinder(host: host)
-                                    } label: {
-                                        Image(systemName: "folder")
-                                            .font(.system(size: 11))
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .help("在访达中打开")
-                                }
 
-                                Button {
-                                    viewModel.toggleMount(host: host)
-                                } label: {
-                                    Text(status.isBusy ? "…" : (status.isMounted ? "卸载" : "挂载"))
-                                        .font(.system(size: 11, weight: .medium))
-                                        .frame(width: 38)
+                                    Button {
+                                        viewModel.toggleMount(host: host)
+                                    } label: {
+                                        Text(status.isBusy ? "…" : (status.isMounted ? "卸载" : "挂载"))
+                                            .font(.system(size: 11, weight: .medium))
+                                            .frame(width: 38)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .disabled(status.isBusy)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                                .disabled(status.isBusy)
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(status.isMounted ? Color.green.opacity(0.08) : Color.clear)
+                            .background(status.isDegraded ? Color.orange.opacity(0.10) : (status.isMounted ? Color.green.opacity(0.08) : Color.clear))
                             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         }
                     }
@@ -116,7 +144,7 @@ struct MenuBarView: View {
 
                 Spacer()
 
-                if viewModel.mountedCount > 0 {
+                if viewModel.activeMountCount > 0 {
                     Button("全部卸载") {
                         viewModel.unmountAll()
                     }
@@ -194,6 +222,7 @@ struct MenuBarView: View {
     private func dotColor(for status: MountStatus) -> Color {
         switch status {
         case .mounted: return .green
+        case .degraded: return .orange
         case .mounting, .unmounting: return .orange
         case .error: return .red
         case .unmounted: return .secondary.opacity(0.4)

@@ -4,11 +4,24 @@ enum MountStatus: Equatable {
     case unmounted
     case mounting
     case mounted(source: String?)
+    case degraded(source: String?, reason: String)
     case unmounting
     case error(message: String, detail: String?)
 
     var isMounted: Bool {
         if case .mounted = self { return true }
+        return false
+    }
+
+    var isMountedInKernel: Bool {
+        switch self {
+        case .mounted, .degraded: return true
+        default: return false
+        }
+    }
+
+    var isDegraded: Bool {
+        if case .degraded = self { return true }
         return false
     }
 
@@ -24,6 +37,7 @@ enum MountStatus: Equatable {
         case .unmounted: return "未挂载"
         case .mounting: return "正在挂载..."
         case .mounted: return "已挂载"
+        case .degraded: return "已掉线"
         case .unmounting: return "正在卸载..."
         case .error: return "连接异常"
         }

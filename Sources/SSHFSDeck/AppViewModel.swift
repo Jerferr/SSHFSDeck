@@ -41,7 +41,11 @@ final class AppViewModel: ObservableObject {
 
     private let store = ConfigStore()
     private let monitorQueue = DispatchQueue(label: "local.sshfsdeck.monitor", qos: .utility)
+    private let healthQueue = DispatchQueue(label: "local.sshfsdeck.health", qos: .utility)
     private var isRefreshingStatuses = false
+    private var isCheckingHealth = false
+    private var lastHealthCheckAt: Date = .distantPast
+    private var isNetworkSatisfied = true
     private var networkMonitor: NWPathMonitor?
     private var lastNetworkSignature: String?
     private var pollTimer: Timer?
@@ -91,7 +95,7 @@ final class AppViewModel: ObservableObject {
 
     var visibleHosts: [SSHHostEntry] {
         hosts.filter { host in
-            if mountStatuses[host.alias]?.isMounted == true { return true }
+            if mountStatuses[host.alias]?.isMountedInKernel == true { return true }
             return hostConfigs[host.alias]?.isHidden != true
         }
     }
@@ -102,6 +106,14 @@ final class AppViewModel: ObservableObject {
 
     var mountedCount: Int {
         hosts.filter { mountStatuses[$0.alias]?.isMounted == true }.count
+    }
+
+    var degradedCount: Int {
+        hosts.filter { mountStatuses[$0.alias]?.isDegraded == true }.count
+    }
+
+    var activeMountCount: Int {
+        hosts.filter { mountStatuses[$0.alias]?.isMountedInKernel == true }.count
     }
 
     var pinnedHosts: [SSHHostEntry] {
@@ -144,7 +156,7 @@ final class AppViewModel: ObservableObject {
             case .all:
                 break
             case .mounted:
-                if !status.isMounted { return false }
+                if !status.isMountedInKernel { return false }
             case .pinned:
                 if cfg?.isPinned != true { return false }
             }
@@ -163,9 +175,9 @@ final class AppViewModel: ObservableObject {
         }
 
         return filtered.sorted { a, b in
-            let aMounted = mountStatuses[a.alias]?.isMounted == true
-            let bMounted = mountStatuses[b.alias]?.isMounted == true
-            if aMounted != bMounted { return aMounted }
+            let aRank = sortRank(for: mountStatuses[a.alias] ?? .unmounted)
+            let bRank = sortRank(for: mountStatuses[b.alias] ?? .unmounted)
+            if aRank != bRank { return aRank < bRank }
 
             let aPinned = hostConfigs[a.alias]?.isPinned == true
             let bPinned = hostConfigs[b.alias]?.isPinned == true
@@ -177,15 +189,25 @@ final class AppViewModel: ObservableObject {
 
     var menuBarHosts: [SSHHostEntry] {
         let sorted = visibleHosts.sorted { a, b in
-            let aMounted = mountStatuses[a.alias]?.isMounted == true
-            let bMounted = mountStatuses[b.alias]?.isMounted == true
-            if aMounted != bMounted { return aMounted }
+            let aRank = sortRank(for: mountStatuses[a.alias] ?? .unmounted)
+            let bRank = sortRank(for: mountStatuses[b.alias] ?? .unmounted)
+            if aRank != bRank { return aRank < bRank }
             let aPinned = hostConfigs[a.alias]?.isPinned == true
             let bPinned = hostConfigs[b.alias]?.isPinned == true
             if aPinned != bPinned { return aPinned }
             return a.alias.localizedCaseInsensitiveCompare(b.alias) == .orderedAscending
         }
         return sorted
+    }
+
+    private func sortRank(for status: MountStatus) -> Int {
+        switch status {
+        case .degraded: return 0
+        case .mounted: return 1
+        case .mounting, .unmounting: return 2
+        case .error: return 3
+        case .unmounted: return 4
+        }
     }
 
     func isConfigured(_ alias: String) -> Bool {
@@ -246,6 +268,7 @@ final class AppViewModel: ObservableObject {
 
                 self.hosts = combined
                 self.applyActiveMounts(activeMounts, stalePaths: stalePaths)
+                self.runHealthChecks(force: true)
 
                 if initialLaunch && !self.didAutoMount {
                     self.didAutoMount = true
@@ -267,6 +290,82 @@ final class AppViewModel: ObservableObject {
                 guard let self else { return }
                 self.isRefreshingStatuses = false
                 self.applyActiveMounts(activeMounts, stalePaths: stalePaths)
+                // Periodically probe real remote TCP reachability (every 12s) without touching NFS VFS
+                if Date().timeIntervalSince(self.lastHealthCheckAt) >= 12.0 {
+                    self.runHealthChecks(force: false)
+                }
+            }
+        }
+    }
+
+    func runHealthChecks(force: Bool) {
+        let targets = hosts.filter { mountStatuses[$0.alias]?.isMountedInKernel == true }
+        guard !targets.isEmpty else { return }
+        if isCheckingHealth && !force { return }
+        guard !isCheckingHealth else { return }
+
+        isCheckingHealth = true
+        lastHealthCheckAt = Date()
+        let allHostsSnapshot = hosts
+        let prefsSnapshot = preferences
+        let netOK = isNetworkSatisfied
+
+        healthQueue.async { [weak self] in
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var results: [String: String?] = [:]
+
+            for host in targets {
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    let reason = MountEngine.checkMountConnectivity(
+                        host: host,
+                        allHosts: allHostsSnapshot,
+                        preferences: prefsSnapshot,
+                        isNetworkSatisfied: netOK
+                    )
+                    lock.lock()
+                    results[host.alias] = reason
+                    lock.unlock()
+                    group.leave()
+                }
+            }
+
+            _ = group.wait(timeout: .now() + 9.0)
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isCheckingHealth = false
+                for (alias, reason) in results {
+                    guard let current = self.mountStatuses[alias], !current.isBusy else { continue }
+                    let source: String?
+                    switch current {
+                    case .mounted(let s): source = s
+                    case .degraded(let s, _): source = s
+                    default: continue
+                    }
+
+                    if let reason {
+                        let wasHealthy = current.isMounted
+                        self.mountStatuses[alias] = .degraded(source: source, reason: reason)
+                        if wasHealthy, let host = self.hosts.first(where: { $0.alias == alias }) {
+                            let name = self.displayTitle(for: host)
+                            let cfg = self.effectiveConfig(for: alias)
+                            self.appendLog(host: alias, level: .warning, message: "连接已掉线：\(reason)")
+                            self.showToast("\(name) 已掉线")
+                            if self.preferences.enableNotifications {
+                                NotificationManager.shared.sendDisconnected(
+                                    alias: alias,
+                                    displayName: name,
+                                    mountPath: cfg.compactLocalMountPath
+                                )
+                            }
+                        }
+                    } else if current.isDegraded {
+                        self.mountStatuses[alias] = .mounted(source: source)
+                        self.appendLog(host: alias, level: .success, message: "远端连接已恢复可达")
+                    }
+                }
             }
         }
     }
@@ -291,15 +390,37 @@ final class AppViewModel: ObservableObject {
                     if case .mounted = existing {
                         appendLog(host: alias, level: .warning, message: "检测到失效挂载：\(cfg.compactLocalMountPath)")
                     }
+                } else if !isNetworkSatisfied {
+                    // Instant honest offline status when macOS reports no network
+                    let wasHealthy = existing.isMounted
+                    mountStatuses[alias] = .degraded(source: source, reason: "本机网络已断开，挂载连接已失效")
+                    userInitiatedUnmounts.remove(alias)
+                    if wasHealthy {
+                        let name = displayTitle(for: host)
+                        appendLog(host: alias, level: .warning, message: "本机网络断开，挂载已标记为掉线")
+                        if preferences.enableNotifications {
+                            NotificationManager.shared.sendDisconnected(
+                                alias: alias,
+                                displayName: name,
+                                mountPath: cfg.compactLocalMountPath
+                            )
+                        }
+                    }
                 } else {
-                    mountStatuses[alias] = .mounted(source: source)
+                    // Preserve existing `.degraded` status until health probe confirms recovery!
+                    if case .degraded(_, let reason) = existing {
+                        mountStatuses[alias] = .degraded(source: source, reason: reason)
+                    } else {
+                        mountStatuses[alias] = .mounted(source: source)
+                    }
                     userInitiatedUnmounts.remove(alias)
                 }
-            } else if case .mounted = existing {
+            } else if existing.isMountedInKernel {
+                let wasHealthy = existing.isMounted
                 mountStatuses[alias] = .unmounted
                 if userInitiatedUnmounts.contains(alias) {
                     userInitiatedUnmounts.remove(alias)
-                } else {
+                } else if wasHealthy {
                     let name = displayTitle(for: host)
                     appendLog(host: alias, level: .warning, message: "检测到连接意外断开：\(cfg.compactLocalMountPath)")
                     showToast("\(name) 已断开连接")
@@ -329,10 +450,54 @@ final class AppViewModel: ObservableObject {
     func toggleMount(host: SSHHostEntry) {
         let status = mountStatuses[host.alias] ?? .unmounted
         if status.isBusy { return }
-        if status.isMounted {
+        if status.isDegraded {
+            unmount(host: host, force: true)
+        } else if status.isMounted {
             unmount(host: host, force: false)
         } else {
             mount(host: host)
+        }
+    }
+
+    func reconnect(host: SSHHostEntry) {
+        let alias = host.alias
+        guard backendInfo.isReady, let sshfsPath = backendInfo.sshfsPath else {
+            showToast("未检测到 sshfs，请在设置中检查环境")
+            return
+        }
+        var cfg = effectiveConfig(for: alias)
+        let prefs = preferences
+        userInitiatedUnmounts.insert(alias)
+        mountStatuses[alias] = .mounting
+        appendLog(host: alias, level: .info, message: "正在强制清理旧挂载并重新连接…")
+
+        monitorQueue.async { [weak self] in
+            // 1. Force unmount stale mount and kill orphaned go-nfsv4/sshfs daemons
+            _ = MountEngine.unmount(mountPath: cfg.expandedLocalMountPath, force: true)
+            // 2. Fresh mount attempt
+            let result = MountEngine.mount(
+                sshfsPath: sshfsPath,
+                host: host,
+                config: cfg,
+                preferences: prefs
+            )
+            let refreshed = MountEngine.listActiveMounts()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.userInitiatedUnmounts.remove(alias)
+                switch result {
+                case .success:
+                    self.mountStatuses[alias] = .mounted(source: refreshed[cfg.expandedLocalMountPath])
+                    cfg.lastMountedAt = Date()
+                    self.hostConfigs[alias] = cfg
+                    self.persist()
+                    self.appendLog(host: alias, level: .success, message: "已重新挂载到 \(cfg.compactLocalMountPath)")
+                    self.showToast("已重新挂载 \(self.displayTitle(for: host))")
+                case .failure(let err):
+                    self.mountStatuses[alias] = .error(message: err.summary, detail: err.detail)
+                    self.appendLog(host: alias, level: .error, message: "重连失败：\(err.summary)")
+                }
+            }
         }
     }
 
@@ -417,9 +582,10 @@ final class AppViewModel: ObservableObject {
     }
 
     func unmountAll(force: Bool = false) {
-        let mountedHosts = hosts.filter { mountStatuses[$0.alias]?.isMounted == true }
+        let mountedHosts = hosts.filter { mountStatuses[$0.alias]?.isMountedInKernel == true }
         for host in mountedHosts {
-            unmount(host: host, force: force)
+            let isStaleOrDegraded = mountStatuses[host.alias]?.isDegraded == true
+            unmount(host: host, force: force || isStaleOrDegraded)
         }
     }
 
@@ -789,8 +955,10 @@ final class AppViewModel: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.appendLog(host: nil, level: .info, message: "系统已唤醒，正在安全刷新挂载状态")
-                self?.refreshMountStatuses()
+                guard let self else { return }
+                self.appendLog(host: nil, level: .info, message: "系统已唤醒，正在校验挂载连接状态")
+                self.refreshMountStatuses()
+                self.runHealthChecks(force: true)
             }
         }
     }
@@ -798,16 +966,19 @@ final class AppViewModel: ObservableObject {
     private func setupNetworkMonitor() {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = (path.status == .satisfied)
             let ifaceNames = path.availableInterfaces.map(\.name).sorted().joined(separator: ",")
             let signature = "\(path.status)|\(ifaceNames)|expensive=\(path.isExpensive)"
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.isNetworkSatisfied = satisfied
                 let previous = self.lastNetworkSignature
                 self.lastNetworkSignature = signature
                 guard previous != nil && previous != signature else { return }
-                let statusText = (path.status == .satisfied) ? "网络已切换/恢复" : "网络已断开"
-                self.appendLog(host: nil, level: .info, message: "\(statusText)，正在非阻塞校验挂载状态")
+                let statusText = satisfied ? "网络已切换/恢复" : "网络已断开"
+                self.appendLog(host: nil, level: satisfied ? .info : .warning, message: "\(statusText)，正在校验挂载连接状态")
                 self.refreshMountStatuses()
+                self.runHealthChecks(force: true)
             }
         }
         monitor.start(queue: monitorQueue)

@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 enum MountEngine {
     static let standardPathEnv = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -192,6 +193,108 @@ enum MountEngine {
             }
         }
         return stale
+    }
+
+    /// Lightweight, zero-VFS TCP connectivity probe against `host:port`.
+    /// Never touches the NFS/FUSE-T mountpoint and does not generate SSH auth logs.
+    static func probeTCP(host: String, port: Int, timeout: TimeInterval = 3.0) -> Bool {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, port > 0, port <= 65535,
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
+            return false
+        }
+
+        let connection = NWConnection(host: NWEndpoint.Host(trimmed), port: nwPort, using: .tcp)
+        let semaphore = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var finished = false
+        var reachable = false
+
+        func complete(_ ok: Bool) {
+            lock.lock()
+            let shouldSignal = !finished
+            if shouldSignal {
+                finished = true
+                reachable = ok
+            }
+            lock.unlock()
+            if shouldSignal {
+                connection.cancel()
+                semaphore.signal()
+            }
+        }
+
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                complete(true)
+            case .failed, .cancelled:
+                complete(false)
+            default:
+                break
+            }
+        }
+
+        let queue = DispatchQueue(label: "local.sshfsdeck.tcpprobe")
+        connection.start(queue: queue)
+        let waitResult = semaphore.wait(timeout: .now() + timeout)
+        if waitResult == .timedOut {
+            complete(false)
+        }
+        return reachable
+    }
+
+    /// Non-blocking remote reachability check for an active mount (bypasses NFS/FUSE-T completely).
+    /// Returns nil when healthy, or a concise Chinese reason when unreachable/disconnected.
+    static func checkMountConnectivity(
+        host: SSHHostEntry,
+        allHosts: [SSHHostEntry],
+        preferences: AppPreferences,
+        isNetworkSatisfied: Bool
+    ) -> String? {
+        guard isNetworkSatisfied else {
+            return "本机网络已断开，挂载连接已失效"
+        }
+
+        // 1. If host uses ProxyJump, probe the first jump hop directly via TCP
+        if let rawJump = host.proxyJump?.trimmingCharacters(in: .whitespacesAndNewlines), !rawJump.isEmpty {
+            let firstHop = rawJump.split(separator: ",").first
+                .map { String($0).trimmingCharacters(in: .whitespaces) } ?? rawJump
+            // Strip optional user@ prefix in ProxyJump
+            let hopAlias = firstHop.split(separator: "@").last.map(String.init) ?? firstHop
+            if let jumpEntry = allHosts.first(where: { $0.alias == hopAlias }) {
+                let jumpHost = jumpEntry.hostName ?? jumpEntry.alias
+                let jumpPort = jumpEntry.port ?? 22
+                if !probeTCP(host: jumpHost, port: jumpPort, timeout: 3.5) {
+                    return "跳板机 \(hopAlias)（\(jumpHost):\(jumpPort)）不可达，连接已掉线"
+                }
+                return nil
+            } else {
+                // Jump host isn't in parsed hosts; do a quick non-interactive ssh probe
+                let probe = runSSHProbe(target: host.alias, preferences: preferences, timeout: 7)
+                if probe.exitCode == 0 && probe.stdout.contains("SSHFS_DECK_OK") {
+                    return nil
+                }
+                return "经过跳板机 \(hopAlias) 无法连通远端，连接可能已掉线"
+            }
+        }
+
+        // 2. If host uses ProxyCommand (e.g. cloudflared/nc), verify via short SSH probe
+        if let proxyCmd = host.proxyCommand?.trimmingCharacters(in: .whitespacesAndNewlines), !proxyCmd.isEmpty {
+            let probe = runSSHProbe(target: host.alias, preferences: preferences, timeout: 7)
+            if probe.exitCode == 0 && probe.stdout.contains("SSHFS_DECK_OK") {
+                return nil
+            }
+            return "代理连接（ProxyCommand）已断开或不可达"
+        }
+
+        // 3. Direct host: pure TCP check (fast, zero SSH auth log spam)
+        let targetHost = host.hostName ?? host.alias
+        let targetPort = host.port ?? 22
+        if !probeTCP(host: targetHost, port: targetPort, timeout: 3.5) {
+            return "无法连通 \(targetHost):\(targetPort)，网络可能已切换或服务器离线"
+        }
+        return nil
     }
 
     static func buildMountArguments(

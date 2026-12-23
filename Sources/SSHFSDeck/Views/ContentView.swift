@@ -76,7 +76,7 @@ struct ContentView: View {
 
             Spacer()
 
-            if viewModel.mountedCount >= 2 {
+            if viewModel.activeMountCount >= 2 {
                 Button {
                     viewModel.unmountAll()
                 } label: {
@@ -256,6 +256,7 @@ struct ContentView: View {
                             existingGroups: viewModel.existingGroupNames,
                             isStale: viewModel.staleAliases.contains(host.alias),
                             onToggleMount: { viewModel.toggleMount(host: host) },
+                            onReconnect: { viewModel.reconnect(host: host) },
                             onForceUnmount: { viewModel.unmount(host: host, force: true) },
                             onTogglePin: { viewModel.togglePin(host: host) },
                             onEdit: { viewModel.editingHost = host },
@@ -359,11 +360,16 @@ struct ContentView: View {
         HStack(spacing: 14) {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(viewModel.mountedCount > 0 ? Color.green : Color.secondary.opacity(0.45))
+                    .fill(viewModel.degradedCount > 0 ? Color.orange : (viewModel.mountedCount > 0 ? Color.green : Color.secondary.opacity(0.45)))
                     .frame(width: 7, height: 7)
-                Text("已挂载 \(viewModel.mountedCount) / \(viewModel.visibleHosts.count)")
+                Text("在线 \(viewModel.mountedCount) / \(viewModel.visibleHosts.count)")
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
+                if viewModel.degradedCount > 0 {
+                    Text("· 掉线 \(viewModel.degradedCount)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.orange)
+                }
             }
 
             if !viewModel.hiddenHosts.isEmpty {
@@ -446,6 +452,7 @@ private struct HostRowView: View {
     let existingGroups: [String]
     let isStale: Bool
     let onToggleMount: () -> Void
+    let onReconnect: () -> Void
     let onForceUnmount: () -> Void
     let onTogglePin: () -> Void
     let onEdit: () -> Void
@@ -502,7 +509,7 @@ private struct HostRowView: View {
 
                         Text(config.compactLocalMountPath)
                             .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundColor(status.isMounted ? .green : .secondary)
+                            .foregroundColor(status.isDegraded ? .orange : (status.isMounted ? .green : .secondary))
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
@@ -564,7 +571,11 @@ private struct HostRowView: View {
                             }
                         }
 
-                        if status.isMounted {
+                        if status.isDegraded {
+                            Divider()
+                            Button("强制卸载并重新挂载", action: onReconnect)
+                            Button("强制卸载", role: .destructive, action: onForceUnmount)
+                        } else if status.isMounted {
                             Divider()
                             Button("在访达中打开", action: onOpenFinder)
                             Button("用 \(preferredTerminalName) 打开", action: onOpenTerminal)
@@ -577,6 +588,7 @@ private struct HostRowView: View {
                                     }
                                 }
                             }
+                            Button("重新挂载", action: onReconnect)
                             Button("强制卸载", role: .destructive, action: onForceUnmount)
                         } else {
                             Divider()
@@ -595,7 +607,9 @@ private struct HostRowView: View {
                 }
             }
 
-            if case .error(let message, let detail) = status {
+            if case .degraded(_, let reason) = status {
+                degradedBanner(reason: reason)
+            } else if case .error(let message, let detail) = status {
                 errorBanner(message: message, detail: detail)
             }
         }
@@ -619,6 +633,16 @@ private struct HostRowView: View {
                     .frame(width: 16, height: 16)
                 Circle()
                     .fill(Color.green)
+                    .frame(width: 8, height: 8)
+            }
+            .frame(width: 18, height: 18)
+        case .degraded:
+            ZStack {
+                Circle()
+                    .fill(Color.orange.opacity(0.24))
+                    .frame(width: 16, height: 16)
+                Circle()
+                    .fill(Color.orange)
                     .frame(width: 8, height: 8)
             }
             .frame(width: 18, height: 18)
@@ -651,6 +675,15 @@ private struct HostRowView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(true)
+        } else if status.isDegraded {
+            Button(action: onReconnect) {
+                Text("重连")
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(minWidth: 46)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .controlSize(.small)
         } else if status.isMounted {
             Button(action: onToggleMount) {
                 Text("卸载")
@@ -767,9 +800,39 @@ private struct HostRowView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
+    private func degradedBanner(reason: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.system(size: 11.5))
+                .foregroundColor(.orange)
+            Text("已掉线：\(reason)（为避免访达卡死，已暂停快捷打开）")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(.orange)
+                .lineLimit(2)
+            Spacer()
+            Button("强制卸载") {
+                onForceUnmount()
+            }
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundColor(.orange)
+            .buttonStyle(.link)
+            Button("诊断") {
+                onDiagnose()
+            }
+            .font(.system(size: 11))
+            .buttonStyle(.link)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.orange.opacity(0.09))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
     private var rowBackground: some View {
         Group {
-            if status.isMounted {
+            if status.isDegraded {
+                Color.orange.opacity(isHovered ? 0.08 : 0.05)
+            } else if status.isMounted {
                 Color.green.opacity(isHovered ? 0.08 : 0.05)
             } else {
                 Color(nsColor: .controlBackgroundColor).opacity(isHovered ? 0.92 : 0.72)
@@ -780,7 +843,7 @@ private struct HostRowView: View {
     private var rowBorder: some View {
         RoundedRectangle(cornerRadius: 11, style: .continuous)
             .stroke(
-                status.isMounted ? Color.green.opacity(0.28) : Color.primary.opacity(isHovered ? 0.14 : 0.08),
+                status.isDegraded ? Color.orange.opacity(0.32) : (status.isMounted ? Color.green.opacity(0.28) : Color.primary.opacity(isHovered ? 0.14 : 0.08)),
                 lineWidth: 1
             )
     }

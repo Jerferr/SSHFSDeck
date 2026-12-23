@@ -65,8 +65,12 @@ struct SSHFSDeckApp: App {
             }
         } label: {
             HStack(spacing: 3) {
-                Image(systemName: viewModel.mountedCount > 0 ? "externaldrive.fill.badge.checkmark" : "externaldrive")
-                if viewModel.mountedCount > 0 {
+                Image(systemName: viewModel.degradedCount > 0 ? "externaldrive.badge.exclamationmark" : (viewModel.mountedCount > 0 ? "externaldrive.fill.badge.checkmark" : "externaldrive"))
+                if viewModel.degradedCount > 0 {
+                    Text("\(viewModel.degradedCount)!")
+                        .font(.system(size: 11, weight: .semibold))
+                        .monospacedDigit()
+                } else if viewModel.mountedCount > 0 {
                     Text("\(viewModel.mountedCount)")
                         .font(.system(size: 11, weight: .semibold))
                         .monospacedDigit()

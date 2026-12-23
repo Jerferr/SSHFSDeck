@@ -151,6 +151,17 @@ struct TestMain {
         let activeMounts = MountEngine.listActiveMounts()
         assertTrue(activeMounts["/"] != nil, "getfsstat should include root mount /")
 
+        // Verify MountStatus degraded semantics
+        let degraded = MountStatus.degraded(source: "fuse-t:/demo", reason: "offline")
+        assertTrue(!degraded.isMounted, "degraded should not report healthy mounted")
+        assertTrue(degraded.isDegraded, "degraded should report isDegraded")
+        assertTrue(degraded.isMountedInKernel, "degraded should still report isMountedInKernel")
+        assertTrue(degraded.statusLabel == "已掉线", "degraded label should be 已掉线")
+
+        // Verify probeTCP cleanly fails fast on closed port
+        let unreachable = MountEngine.probeTCP(host: "127.0.0.1", port: 59999, timeout: 1.0)
+        assertTrue(!unreachable, "probeTCP should return false on closed port")
+
         // Verify friendly error mapping
         let permErr = MountEngine.friendlyError(exitCode: 1, rawOutput: "Permission denied (publickey).")
         assertTrue(permErr.summary.contains("认证失败"), "friendly auth error")
