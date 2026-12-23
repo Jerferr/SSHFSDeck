@@ -158,9 +158,9 @@ struct TestMain {
         assertTrue(degraded.isMountedInKernel, "degraded should still report isMountedInKernel")
         assertTrue(degraded.statusLabel == "已掉线", "degraded label should be 已掉线")
 
-        // Verify probeTCP cleanly fails fast on closed port
-        let unreachable = MountEngine.probeTCP(host: "127.0.0.1", port: 59999, timeout: 1.0)
-        assertTrue(!unreachable, "probeTCP should return false on closed port")
+        // Verify probeSSHBanner cleanly fails fast on closed port
+        let unreachable = MountEngine.probeSSHBanner(host: "127.0.0.1", port: 59999, timeout: 1.0)
+        assertTrue(!unreachable, "probeSSHBanner should return false on closed port")
 
         // Verify friendly error mapping
         let permErr = MountEngine.friendlyError(exitCode: 1, rawOutput: "Permission denied (publickey).")

@@ -195,9 +195,11 @@ enum MountEngine {
         return stale
     }
 
-    /// Lightweight, zero-VFS TCP connectivity probe against `host:port`.
-    /// Never touches the NFS/FUSE-T mountpoint and does not generate SSH auth logs.
-    static func probeTCP(host: String, port: Int, timeout: TimeInterval = 3.0) -> Bool {
+    /// Lightweight, zero-VFS SSH banner probe against `host:port`.
+    /// Connects via TCP AND verifies the peer actually responds with an `SSH-` protocol banner.
+    /// Catches fake-TCP / TUN proxies / half-open NAT drops where TCP connect() succeeds but SSH is dead!
+    /// Never touches the NFS/FUSE-T mountpoint and does not generate SSH authentication logs.
+    static func probeSSHBanner(host: String, port: Int, timeout: TimeInterval = 3.5) -> Bool {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, port > 0, port <= 65535,
               let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
@@ -227,7 +229,18 @@ enum MountEngine {
         connection.stateUpdateHandler = { state in
             switch state {
             case .ready:
-                complete(true)
+                connection.receive(minimumIncompleteLength: 4, maximumLength: 128) { data, _, _, error in
+                    if error != nil {
+                        complete(false)
+                        return
+                    }
+                    guard let data, !data.isEmpty,
+                          let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) else {
+                        complete(false)
+                        return
+                    }
+                    complete(text.hasPrefix("SSH-"))
+                }
             case .failed, .cancelled:
                 complete(false)
             default:
@@ -235,13 +248,26 @@ enum MountEngine {
             }
         }
 
-        let queue = DispatchQueue(label: "local.sshfsdeck.tcpprobe")
+        let queue = DispatchQueue(label: "local.sshfsdeck.sshbanner")
         connection.start(queue: queue)
         let waitResult = semaphore.wait(timeout: .now() + timeout)
         if waitResult == .timedOut {
             complete(false)
         }
         return reachable
+    }
+
+    /// Checks in-memory process table for an active `ssh ... <alias> -s sftp` session owned by sshfs.
+    /// Zero filesystem syscalls — detects disconnected/retrying sshfs mounts instantly!
+    static func hasLiveSFTPSession(alias: String) -> Bool {
+        let result = runCommand(executable: "/bin/ps", arguments: ["-axo", "args"], timeout: 4)
+        guard result.exitCode == 0 else { return true }
+        let targetToken = " \(alias) -s sftp"
+        let targetQuoted = " '\(alias)' -s sftp"
+        return result.stdout.components(separatedBy: .newlines).contains { line in
+            let isSSH = line.hasPrefix("ssh ") || line.contains("/ssh ")
+            return isSSH && (line.contains(targetToken) || line.contains(targetQuoted))
+        }
     }
 
     /// Non-blocking remote reachability check for an active mount (bypasses NFS/FUSE-T completely).
@@ -256,21 +282,24 @@ enum MountEngine {
             return "本机网络已断开，挂载连接已失效"
         }
 
-        // 1. If host uses ProxyJump, probe the first jump hop directly via TCP
+        // 0. Instant process-table check: when sshfs is connected, an `ssh ... <alias> -s sftp` process exists.
+        if !hasLiveSFTPSession(alias: host.alias) {
+            return "SSH/SFTP 子会话已断开（sshfs 处于等待重连或僵死状态）"
+        }
+
+        // 1. If host uses ProxyJump, verify first jump hop actually sends an SSH- banner
         if let rawJump = host.proxyJump?.trimmingCharacters(in: .whitespacesAndNewlines), !rawJump.isEmpty {
             let firstHop = rawJump.split(separator: ",").first
                 .map { String($0).trimmingCharacters(in: .whitespaces) } ?? rawJump
-            // Strip optional user@ prefix in ProxyJump
-            let hopAlias = firstHop.split(separator: "@").last.map(String.init) ?? firstHop
+            let hopAlias = firstHop.split(separator: "@").last.map(String.init) ?? rawJump
             if let jumpEntry = allHosts.first(where: { $0.alias == hopAlias }) {
                 let jumpHost = jumpEntry.hostName ?? jumpEntry.alias
                 let jumpPort = jumpEntry.port ?? 22
-                if !probeTCP(host: jumpHost, port: jumpPort, timeout: 3.5) {
-                    return "跳板机 \(hopAlias)（\(jumpHost):\(jumpPort)）不可达，连接已掉线"
+                if !probeSSHBanner(host: jumpHost, port: jumpPort, timeout: 3.5) {
+                    return "跳板机 \(hopAlias)（\(jumpHost):\(jumpPort)）未响应 SSH 握手，连接已掉线"
                 }
                 return nil
             } else {
-                // Jump host isn't in parsed hosts; do a quick non-interactive ssh probe
                 let probe = runSSHProbe(target: host.alias, preferences: preferences, timeout: 7)
                 if probe.exitCode == 0 && probe.stdout.contains("SSHFS_DECK_OK") {
                     return nil
@@ -288,11 +317,11 @@ enum MountEngine {
             return "代理连接（ProxyCommand）已断开或不可达"
         }
 
-        // 3. Direct host: pure TCP check (fast, zero SSH auth log spam)
+        // 3. Direct host: require real `SSH-` protocol banner (catches proxy/TUN fake-TCP & dead peers!)
         let targetHost = host.hostName ?? host.alias
         let targetPort = host.port ?? 22
-        if !probeTCP(host: targetHost, port: targetPort, timeout: 3.5) {
-            return "无法连通 \(targetHost):\(targetPort)，网络可能已切换或服务器离线"
+        if !probeSSHBanner(host: targetHost, port: targetPort, timeout: 3.5) {
+            return "目标主机 \(targetHost):\(targetPort) 未响应 SSH 握手，网络可能已切换或服务器离线"
         }
         return nil
     }
